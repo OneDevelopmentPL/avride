@@ -1,0 +1,766 @@
+import { spawn } from 'child_process';
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
+
+export interface CliDiagnostic {
+  file: string;
+  line: number;
+  column: number;
+  severity: 'error' | 'warning' | 'info' | 'hint';
+  message: string;
+  source: 'compiler';
+}
+
+export interface MemorySection {
+  name: string;
+  size: number;
+  maxSize: number;
+  percentage: number;
+}
+
+export interface CompileOutput {
+  success: boolean;
+  stdout: string;
+  stderr: string;
+  diagnostics: CliDiagnostic[];
+  flash?: MemorySection;
+  ram?: MemorySection;
+  buildPath: string;
+  durationMs: number;
+}
+
+function getCandidateCliPaths(): string[] {
+  const isWin = process.platform === 'win32';
+  const exe = isWin ? 'arduino-cli.exe' : 'arduino-cli';
+  const candidates: string[] = [exe];
+
+  if (isWin) {
+    const localAppData = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
+    const programFiles = process.env.ProgramFiles || 'C:\\Program Files';
+    candidates.push(
+      path.join(programFiles, 'Arduino CLI', exe),
+      path.join(localAppData, 'Programs', 'Arduino CLI', exe),
+      path.join(os.homedir(), 'scoop', 'shims', exe),
+      path.join('C:\\ProgramData\\chocolatey\\bin', exe)
+    );
+  } else {
+    candidates.push(
+      '/opt/homebrew/bin/arduino-cli',
+      '/usr/local/bin/arduino-cli',
+      path.join(os.homedir(), '.local', 'bin', 'arduino-cli'),
+      path.join(os.homedir(), 'bin', 'arduino-cli')
+    );
+  }
+
+  return candidates;
+}
+
+let cachedCliPath: string | null = null;
+
+export function resolveArduinoCliPath(): string {
+  if (cachedCliPath) return cachedCliPath;
+
+  for (const candidate of getCandidateCliPaths()) {
+    if (path.isAbsolute(candidate)) {
+      if (fs.existsSync(candidate)) {
+        cachedCliPath = candidate;
+        return candidate;
+      }
+    }
+  }
+  return process.platform === 'win32' ? 'arduino-cli.exe' : 'arduino-cli';
+}
+
+export function getIsolatedUserDir(): string {
+  const dir = path.join(os.homedir(), 'Documents', 'AvrIDE', '.arduino-user');
+  fs.mkdirSync(path.join(dir, 'libraries'), { recursive: true });
+  return dir;
+}
+
+function getCliEnv(): NodeJS.ProcessEnv {
+  return {
+    ...process.env,
+    ARDUINO_DIRECTORIES_USER: getIsolatedUserDir(),
+    PATH: `${process.env.PATH || ''}${path.delimiter}/opt/homebrew/bin${path.delimiter}/usr/local/bin`,
+  };
+}
+
+function runCli(
+  args: string[],
+  onChunk?: (stream: 'stdout' | 'stderr', text: string) => void
+): Promise<{ code: number; stdout: string; stderr: string }> {
+  return new Promise((resolve) => {
+    const bin = resolveArduinoCliPath();
+    const child = spawn(bin, args, {
+      env: getCliEnv(),
+      windowsHide: true,
+    });
+
+    let stdout = '';
+    let stderr = '';
+
+    child.stdout.on('data', (chunk: Buffer) => {
+      const text = chunk.toString();
+      stdout += text;
+      onChunk?.('stdout', text);
+    });
+
+    child.stderr.on('data', (chunk: Buffer) => {
+      const text = chunk.toString();
+      stderr += text;
+      onChunk?.('stderr', text);
+    });
+
+    child.on('error', (err) => {
+      const msg = `Failed to launch arduino-cli (${bin}): ${err.message}\n`;
+      stderr += msg;
+      onChunk?.('stderr', msg);
+      resolve({ code: 1, stdout, stderr });
+    });
+
+    child.on('close', (code) => {
+      resolve({ code: code ?? 1, stdout, stderr });
+    });
+  });
+}
+
+export async function getCliStatus() {
+  const res = await runCli(['version', '--format', 'json']);
+  if (res.code !== 0) {
+    return {
+      available: false,
+      error: res.stderr.trim() || 'arduino-cli not found in PATH',
+    };
+  }
+  try {
+    const parsed = JSON.parse(res.stdout);
+    return {
+      available: true,
+      version: parsed.VersionString || parsed.version || 'unknown',
+      path: resolveArduinoCliPath(),
+    };
+  } catch {
+    return {
+      available: true,
+      version: res.stdout.trim(),
+      path: resolveArduinoCliPath(),
+    };
+  }
+}
+
+export async function listAllBoards() {
+  const res = await runCli(['board', 'listall', '--format', 'json']);
+  if (res.code !== 0) return [];
+  try {
+    const parsed = JSON.parse(res.stdout);
+    const boards = Array.isArray(parsed.boards) ? parsed.boards : [];
+    return boards.map((b: { name?: string; fqbn?: string; platform?: { id?: string } }) => ({
+      name: b.name || b.fqbn || 'Unknown Board',
+      fqbn: b.fqbn || '',
+      platform: b.platform?.id,
+    }));
+  } catch {
+    return [];
+  }
+}
+
+export async function listConnectedBoards() {
+  const res = await runCli(['board', 'list', '--format', 'json']);
+  if (res.code !== 0) return [];
+  try {
+    const parsed = JSON.parse(res.stdout);
+    const detected = Array.isArray(parsed.detected_ports) ? parsed.detected_ports : [];
+    return detected.map(
+      (entry: {
+        port?: { address?: string; label?: string; protocol?: string; properties?: Record<string, string> };
+        matching_boards?: Array<{ name?: string; fqbn?: string }>;
+      }) => {
+        const portAddress = entry.port?.address || '';
+        const match = entry.matching_boards?.[0];
+        return {
+          path: portAddress,
+          label: entry.port?.label || portAddress,
+          protocol: entry.port?.protocol || 'serial',
+          boardName: match?.name,
+          fqbn: match?.fqbn,
+          serialNumber: entry.port?.properties?.serialNumber,
+        };
+      }
+    );
+  } catch {
+    return [];
+  }
+}
+
+export async function listCores() {
+  const res = await runCli(['core', 'list', '--format', 'json']);
+  if (res.code !== 0) return [];
+  try {
+    const parsed = JSON.parse(res.stdout);
+    const platforms = Array.isArray(parsed.platforms) ? parsed.platforms : Array.isArray(parsed) ? parsed : [];
+    return platforms.map((p: { id?: string; installed_version?: string; latest_version?: string; name?: string }) => ({
+      id: p.id || '',
+      installed: p.installed_version || '',
+      latest: p.latest_version || '',
+      name: p.name || p.id || '',
+    }));
+  } catch {
+    return [];
+  }
+}
+
+export async function listLibraries() {
+  const res = await runCli(['lib', 'list', '--format', 'json']);
+  if (res.code !== 0) return [];
+  try {
+    const parsed = JSON.parse(res.stdout);
+    const libs = Array.isArray(parsed.installed_libraries) ? parsed.installed_libraries : [];
+    return libs.map(
+      (item: {
+        library?: {
+          name?: string;
+          version?: string;
+          sentence?: string;
+          author?: string;
+          provides_includes?: string[];
+        };
+      }) => ({
+        name: item.library?.name || 'Unknown',
+        version: item.library?.version || '',
+        sentence: item.library?.sentence || '',
+        author: item.library?.author || '',
+        includes: Array.isArray(item.library?.provides_includes)
+          ? item.library!.provides_includes!
+          : [],
+      })
+    );
+  } catch {
+    return [];
+  }
+}
+
+export async function searchLibraries(query: string) {
+  const trimmed = query.trim();
+  if (!trimmed) return [];
+  const res = await runCli(['lib', 'search', trimmed, '--format', 'json']);
+  if (res.code !== 0) return [];
+  try {
+    const parsed = JSON.parse(res.stdout);
+    const libs = Array.isArray(parsed.libraries) ? parsed.libraries : [];
+    return libs.slice(0, 80).map(
+      (lib: {
+        name?: string;
+        available_versions?: string[];
+        latest?: {
+          version?: string;
+          author?: string;
+          sentence?: string;
+          category?: string;
+          website?: string;
+        };
+      }) => ({
+        name: lib.name || 'Unknown',
+        version: lib.latest?.version || '',
+        author: lib.latest?.author || '',
+        sentence: lib.latest?.sentence || '',
+        category: lib.latest?.category || '',
+        website: lib.latest?.website || '',
+        availableVersions: Array.isArray(lib.available_versions) ? lib.available_versions : [],
+      })
+    );
+  } catch {
+    return [];
+  }
+}
+
+export interface RegistryItem {
+  name: string;
+  version: string;
+  author?: string;
+  sentence?: string;
+  category?: string;
+  website?: string;
+}
+
+let cachedRegistry: RegistryItem[] | null = null;
+
+function getArduinoDataDir(): string {
+  if (process.platform === 'darwin') {
+    return path.join(os.homedir(), 'Library', 'Arduino15');
+  }
+  if (process.platform === 'win32') {
+    return path.join(
+      process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local'),
+      'Arduino15'
+    );
+  }
+  return path.join(os.homedir(), '.arduino15');
+}
+
+async function ensureRegistryLoaded(): Promise<RegistryItem[]> {
+  if (cachedRegistry) return cachedRegistry;
+
+  const indexPath = path.join(getArduinoDataDir(), 'library_index.json');
+  if (!fs.existsSync(indexPath)) {
+    await runCli(['lib', 'update-index']);
+  }
+
+  if (!fs.existsSync(indexPath)) {
+    return [];
+  }
+
+  try {
+    const raw = fs.readFileSync(indexPath, 'utf-8');
+    const parsed = JSON.parse(raw);
+    const byName = new Map<string, RegistryItem>();
+    for (const entry of parsed.libraries || []) {
+      if (!entry?.name) continue;
+      byName.set(entry.name, {
+        name: entry.name,
+        version: entry.version || '',
+        author: entry.author || '',
+        sentence: entry.sentence || '',
+        category: entry.category || '',
+        website: entry.website || '',
+      });
+    }
+    cachedRegistry = Array.from(byName.values()).sort((a, b) => a.name.localeCompare(b.name));
+    return cachedRegistry;
+  } catch {
+    return [];
+  }
+}
+
+export async function browseLibraryRegistry(query = '', offset = 0, limit = 100) {
+  const all = await ensureRegistryLoaded();
+  const q = query.trim().toLowerCase();
+  const filtered = q
+    ? all.filter(
+        (l) =>
+          l.name.toLowerCase().includes(q) ||
+          (l.sentence || '').toLowerCase().includes(q) ||
+          (l.author || '').toLowerCase().includes(q) ||
+          (l.category || '').toLowerCase().includes(q)
+      )
+    : all;
+
+  return {
+    total: filtered.length,
+    totalRegistry: all.length,
+    items: filtered.slice(offset, offset + limit),
+  };
+}
+
+export async function updateLibraryIndex(
+  onChunk?: (stream: 'stdout' | 'stderr', text: string) => void
+) {
+  cachedRegistry = null;
+  const res = await runCli(['lib', 'update-index'], onChunk);
+  return { success: res.code === 0, stdout: res.stdout, stderr: res.stderr };
+}
+
+export async function installLibrary(
+  name: string,
+  version?: string,
+  onChunk?: (stream: 'stdout' | 'stderr', text: string) => void
+) {
+  const spec = version ? `${name}@${version}` : name;
+  const res = await runCli(['lib', 'install', spec], onChunk);
+  return { success: res.code === 0, stdout: res.stdout, stderr: res.stderr };
+}
+
+export async function uninstallLibrary(
+  name: string,
+  onChunk?: (stream: 'stdout' | 'stderr', text: string) => void
+) {
+  const res = await runCli(['lib', 'uninstall', name], onChunk);
+  if (res.code !== 0) {
+    // Fallback: remove matching directory in isolated user libraries folder if arduino-cli couldn't match the name
+    const libsDir = path.join(getIsolatedUserDir(), 'libraries');
+    if (fs.existsSync(libsDir)) {
+      const normalized = name.toLowerCase().replace(/[^a-z0-9]/g, '');
+      for (const entry of fs.readdirSync(libsDir, { withFileTypes: true })) {
+        if (entry.isDirectory()) {
+          const entryNorm = entry.name.toLowerCase().replace(/[^a-z0-9]/g, '');
+          if (entry.name === name || entryNorm === normalized) {
+            fs.rmSync(path.join(libsDir, entry.name), { recursive: true, force: true });
+            return { success: true, stdout: `Removed ${entry.name}\n`, stderr: '' };
+          }
+        }
+      }
+    }
+  }
+  return { success: res.code === 0, stdout: res.stdout, stderr: res.stderr };
+}
+
+let activeLiveCheckChild: ReturnType<typeof spawn> | null = null;
+
+export async function liveCheckProject(
+  projectPath: string,
+  projectName: string,
+  unsavedFiles: Array<{ relativePath: string; content: string }>,
+  fqbn: string,
+  warningsAll: boolean
+): Promise<{ cancelled?: boolean; diagnostics: CliDiagnostic[]; flash?: MemorySection; ram?: MemorySection }> {
+  if (activeLiveCheckChild) {
+    try {
+      activeLiveCheckChild.kill('SIGTERM');
+    } catch {
+      // ignore
+    }
+    activeLiveCheckChild = null;
+  }
+
+  const safeName = projectName.replace(/[^a-zA-Z0-9_-]/g, '_') || 'sketch';
+  const liveSketchDir = path.join(os.tmpdir(), 'avride-live-src', safeName);
+  const liveBuildDir = path.join(os.tmpdir(), 'avride-live-build', safeName);
+  fs.mkdirSync(liveSketchDir, { recursive: true });
+  fs.mkdirSync(liveBuildDir, { recursive: true });
+
+  // Copy real project files into mirror directory (skipping build/hidden)
+  if (fs.existsSync(projectPath)) {
+    const copyRecursive = (src: string, dst: string) => {
+      fs.mkdirSync(dst, { recursive: true });
+      for (const entry of fs.readdirSync(src, { withFileTypes: true })) {
+        if (entry.name.startsWith('.') || entry.name === 'build') continue;
+        const s = path.join(src, entry.name);
+        const d = path.join(dst, entry.name);
+        if (entry.isDirectory()) copyRecursive(s, d);
+        else fs.copyFileSync(s, d);
+      }
+    };
+    copyRecursive(projectPath, liveSketchDir);
+  }
+
+  // Overlay unsaved open editor buffers
+  for (const uf of unsavedFiles) {
+    if (!uf.relativePath) continue;
+    const target = path.join(liveSketchDir, uf.relativePath);
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    fs.writeFileSync(target, uf.content, 'utf-8');
+  }
+
+  const args = [
+    'compile',
+    '--fqbn',
+    fqbn,
+    '--warnings',
+    warningsAll ? 'all' : 'default',
+    '--build-path',
+    liveBuildDir,
+    '--format',
+    'json',
+    liveSketchDir,
+  ];
+
+  return new Promise((resolve) => {
+    const bin = resolveArduinoCliPath();
+    const child = spawn(bin, args, {
+      env: getCliEnv(),
+      windowsHide: true,
+    });
+    activeLiveCheckChild = child;
+
+    let stdout = '';
+    let stderr = '';
+    let cancelled = false;
+
+    child.stdout.on('data', (chunk: Buffer) => {
+      stdout += chunk.toString();
+    });
+    child.stderr.on('data', (chunk: Buffer) => {
+      stderr += chunk.toString();
+    });
+
+    child.on('error', () => {
+      if (activeLiveCheckChild === child) activeLiveCheckChild = null;
+      resolve({ diagnostics: [] });
+    });
+
+    child.on('close', (code, signal) => {
+      if (activeLiveCheckChild === child) activeLiveCheckChild = null;
+      if (signal === 'SIGTERM' || cancelled) {
+        resolve({ cancelled: true, diagnostics: [] });
+        return;
+      }
+
+      let diagnostics: CliDiagnostic[] = [];
+      let flash: MemorySection | undefined;
+      let ram: MemorySection | undefined;
+      let compilerOut = '';
+      let compilerErr = stderr;
+
+      try {
+        const parsed = JSON.parse(stdout);
+        const builder = parsed.builder_result || parsed;
+        compilerOut = parsed.compiler_out || builder.compiler_out || '';
+        compilerErr = [parsed.compiler_err || builder.compiler_err || '', stderr]
+          .filter(Boolean)
+          .join('\n');
+
+        const sections = builder.executable_sections_size || builder.executable_sections;
+        if (Array.isArray(sections)) {
+          for (const sec of sections) {
+            if (sec.name === 'text' && sec.max_size > 0) {
+              flash = {
+                name: 'Flash',
+                size: sec.size,
+                maxSize: sec.max_size,
+                percentage: Math.round((sec.size / sec.max_size) * 100),
+              };
+            } else if (sec.name === 'data' && sec.max_size > 0) {
+              ram = {
+                name: 'RAM',
+                size: sec.size,
+                maxSize: sec.max_size,
+                percentage: Math.round((sec.size / sec.max_size) * 100),
+              };
+            }
+          }
+        }
+      } catch {
+        compilerOut = stdout;
+      }
+
+      let realLiveDir = path.resolve(liveSketchDir);
+      try {
+        realLiveDir = fs.realpathSync(liveSketchDir);
+      } catch {
+        // fallback to path.resolve
+      }
+
+      const norm = (p: string) =>
+        process.platform === 'win32' ? p.replace(/\\/g, '/').toLowerCase() : p;
+      const liveDirNorm = norm(path.resolve(liveSketchDir));
+      const realLiveDirNorm = norm(realLiveDir);
+
+      diagnostics = parseGccDiagnostics(`${compilerErr}\n${compilerOut}`).map((d) => {
+        let resolvedFile = path.resolve(d.file);
+        try {
+          if (fs.existsSync(d.file)) resolvedFile = fs.realpathSync(d.file);
+        } catch {
+          // keep resolvedFile
+        }
+        const fNorm = norm(resolvedFile);
+        if (fNorm.startsWith(realLiveDirNorm)) {
+          const rel = path.relative(realLiveDir, resolvedFile);
+          return { ...d, file: path.join(projectPath, rel) };
+        }
+        if (fNorm.startsWith(liveDirNorm)) {
+          const rel = path.relative(path.resolve(liveSketchDir), resolvedFile);
+          return { ...d, file: path.join(projectPath, rel) };
+        }
+        // Fallback: match by basename if path is inside avride-live-src
+        if (d.file.includes('avride-live-src')) {
+          return { ...d, file: path.join(projectPath, path.basename(d.file)) };
+        }
+        return d;
+      });
+
+      const projNorm = norm(path.resolve(projectPath));
+      diagnostics = diagnostics.filter(
+        (d) => d.severity === 'error' || norm(path.resolve(d.file)).startsWith(projNorm)
+      );
+
+      if (code === 0 && diagnostics.length === 0) {
+        resolve({ diagnostics: [], flash, ram });
+      } else {
+        resolve({ diagnostics, flash, ram });
+      }
+    });
+
+    child.on('exit', (_code, signal) => {
+      if (signal === 'SIGTERM') cancelled = true;
+    });
+  });
+}
+
+function parseGccDiagnostics(text: string): CliDiagnostic[] {
+  const diagnostics: CliDiagnostic[] = [];
+  const seen = new Set<string>();
+  const lines = text.split(/\r?\n/);
+  // Matches: /path/to/file.ino:12:5: error: 'foo' was not declared in this scope
+  // Also handles Windows drive letters: C:\path\file.ino:12:5: warning: ...
+  const regex = /^((?:[A-Za-z]:)?[^:\r\n]+):(\d+):(?:(\d+):)?\s*(fatal error|error|warning|note):\s*(.+)$/;
+
+  for (const rawLine of lines) {
+    const match = rawLine.match(regex);
+    if (!match) continue;
+    const [, file, lineStr, colStr, rawSev, message] = match;
+    const line = parseInt(lineStr, 10) || 1;
+    const column = colStr ? parseInt(colStr, 10) : 1;
+    const severity: CliDiagnostic['severity'] =
+      rawSev === 'error' || rawSev === 'fatal error'
+        ? 'error'
+        : rawSev === 'warning'
+        ? 'warning'
+        : 'info';
+
+    const key = `${file}:${line}:${column}:${severity}:${message}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+
+    diagnostics.push({
+      file,
+      line,
+      column,
+      severity,
+      message: message.trim(),
+      source: 'compiler',
+    });
+  }
+
+  return diagnostics;
+}
+
+export function getBuildDirForProject(projectPath: string): string {
+  const safeName = path.basename(projectPath).replace(/[^a-zA-Z0-9_-]/g, '_');
+  return path.join(os.tmpdir(), 'avride-builds', safeName);
+}
+
+export async function compileProject(
+  projectPath: string,
+  fqbn: string,
+  warningsAll: boolean,
+  onChunk?: (stream: 'stdout' | 'stderr', text: string) => void
+): Promise<CompileOutput> {
+  const start = Date.now();
+  const buildPath = getBuildDirForProject(projectPath);
+  fs.mkdirSync(buildPath, { recursive: true });
+
+  const args = [
+    'compile',
+    '--fqbn',
+    fqbn,
+    '--warnings',
+    warningsAll ? 'all' : 'default',
+    '--build-path',
+    buildPath,
+    '--format',
+    'json',
+    projectPath,
+  ];
+
+  const res = await runCli(args, (stream, text) => {
+    // Only stream stderr live during JSON compile so we don't dump raw JSON into console
+    if (stream === 'stderr') {
+      onChunk?.(stream, text);
+    }
+  });
+
+  const durationMs = Date.now() - start;
+  let diagnostics: CliDiagnostic[] = [];
+  let flash: MemorySection | undefined;
+  let ram: MemorySection | undefined;
+  let compilerOut = '';
+  let compilerErr = res.stderr;
+
+  try {
+    const parsed = JSON.parse(res.stdout);
+    const builder = parsed.builder_result || parsed;
+    compilerOut = parsed.compiler_out || builder.compiler_out || '';
+    compilerErr = [parsed.compiler_err || builder.compiler_err || '', res.stderr]
+      .filter(Boolean)
+      .join('\n');
+
+    if (Array.isArray(builder.diagnostics)) {
+      diagnostics = builder.diagnostics.map(
+        (d: {
+          severity?: string;
+          message?: string;
+          file?: string;
+          line?: number;
+          column?: number;
+        }) => ({
+          file: d.file || '',
+          line: d.line || 1,
+          column: d.column || 1,
+          severity:
+            d.severity === 'ERROR'
+              ? 'error'
+              : d.severity === 'WARNING'
+              ? 'warning'
+              : 'info',
+          message: d.message || '',
+          source: 'compiler' as const,
+        })
+      );
+    }
+
+    const sections = builder.executable_sections_size || builder.executable_sections;
+    if (Array.isArray(sections)) {
+      for (const sec of sections) {
+        if (sec.name === 'text' && sec.max_size > 0) {
+          flash = {
+            name: 'Flash',
+            size: sec.size,
+            maxSize: sec.max_size,
+            percentage: Math.round((sec.size / sec.max_size) * 100),
+          };
+        } else if (sec.name === 'data' && sec.max_size > 0) {
+          ram = {
+            name: 'RAM',
+            size: sec.size,
+            maxSize: sec.max_size,
+            percentage: Math.round((sec.size / sec.max_size) * 100),
+          };
+        }
+      }
+    }
+  } catch {
+    compilerOut = res.stdout;
+  }
+
+  if (diagnostics.length === 0) {
+    diagnostics = parseGccDiagnostics(`${compilerErr}\n${compilerOut}`);
+  }
+
+  return {
+    success: res.code === 0,
+    stdout: compilerOut,
+    stderr: compilerErr,
+    diagnostics,
+    flash,
+    ram,
+    buildPath,
+    durationMs,
+  };
+}
+
+export async function uploadProject(
+  projectPath: string,
+  fqbn: string,
+  port: string,
+  onChunk?: (stream: 'stdout' | 'stderr', text: string) => void
+) {
+  const start = Date.now();
+  const buildPath = getBuildDirForProject(projectPath);
+  const args = ['upload', '-p', port, '--fqbn', fqbn, '--input-dir', buildPath, projectPath];
+  const res = await runCli(args, onChunk);
+  return {
+    success: res.code === 0,
+    stdout: res.stdout,
+    stderr: res.stderr,
+    durationMs: Date.now() - start,
+  };
+}
+
+export function readPreprocessedCpp(projectPath: string): { found: boolean; content?: string; path?: string } {
+  const buildPath = getBuildDirForProject(projectPath);
+  const sketchDir = path.join(buildPath, 'sketch');
+  if (!fs.existsSync(sketchDir)) {
+    return { found: false };
+  }
+  const files = fs.readdirSync(sketchDir);
+  const cppFile = files.find((f) => f.endsWith('.ino.cpp'));
+  if (!cppFile) {
+    return { found: false };
+  }
+  const fullPath = path.join(sketchDir, cppFile);
+  return {
+    found: true,
+    path: fullPath,
+    content: fs.readFileSync(fullPath, 'utf-8'),
+  };
+}
