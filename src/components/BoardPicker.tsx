@@ -4,6 +4,9 @@ import type { BoardInfo, SerialPortInfo } from '../types/ide';
 
 interface BoardPickerProps {
   boards: BoardInfo[];
+  isLoadingBoards: boolean;
+  boardsError: string | null;
+  onOpenBoards: () => void;
   ports: SerialPortInfo[];
   selectedFqbn: string;
   onSelectFqbn: (fqbn: string) => void;
@@ -11,6 +14,9 @@ interface BoardPickerProps {
 
 export const BoardPicker: React.FC<BoardPickerProps> = ({
   boards,
+  isLoadingBoards,
+  boardsError,
+  onOpenBoards,
   ports,
   selectedFqbn,
   onSelectFqbn,
@@ -102,7 +108,11 @@ export const BoardPicker: React.FC<BoardPickerProps> = ({
           gap: 6,
           padding: '0 8px',
         }}
-        onClick={() => setOpen((v) => !v)}
+        onClick={() => {
+          const willOpen = !open;
+          setOpen(willOpen);
+          if (willOpen) onOpenBoards();
+        }}
         title={`Target Board: ${selectedBoard?.name || selectedFqbn} (${selectedFqbn})`}
       >
         <Cpu size={13} color="#38bdf8" style={{ flexShrink: 0 }} />
@@ -166,7 +176,15 @@ export const BoardPicker: React.FC<BoardPickerProps> = ({
           </div>
 
           <div style={{ maxHeight: 320, overflowY: 'auto', padding: 4 }}>
-            {visibleBoards.length === 0 ? (
+            {isLoadingBoards ? (
+              <div style={{ padding: 12, color: '#64748b', fontSize: 12 }}>
+                Loading board catalog...
+              </div>
+            ) : boardsError ? (
+              <div style={{ padding: 12, color: '#f85149', fontSize: 12 }}>
+                Failed to load boards: {boardsError}
+              </div>
+            ) : visibleBoards.length === 0 ? (
               <div style={{ padding: 12, color: '#64748b', fontSize: 12 }}>
                 No boards match "{query}".
               </div>

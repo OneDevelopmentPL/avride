@@ -93,6 +93,7 @@ export interface RegistryLibrary {
 
 export interface CliStatus {
   available: boolean;
+  checking?: boolean;
   version?: string;
   path?: string;
   error?: string;

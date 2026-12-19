@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { BottomPanel, type BottomTab } from './components/BottomPanel';
 import { EditorPane, type OpenTab } from './components/EditorPane';
 import { NewProjectModal } from './components/NewProjectModal';
@@ -41,6 +41,17 @@ function loadJsonSetting<T>(key: string, fallback: T): T {
   }
 }
 
+function loadEditorSettings(): EditorSettings {
+  const settings = loadJsonSetting('avride.editorSettings', DEFAULT_EDITOR_SETTINGS);
+  try {
+    if (localStorage.getItem('avride.liveCheckDefaultOn.v2') === '1') return settings;
+    localStorage.setItem('avride.liveCheckDefaultOn.v2', '1');
+  } catch {
+    return { ...settings, liveErrorCheck: true };
+  }
+  return { ...settings, liveErrorCheck: true };
+}
+
 function getErrorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
@@ -48,8 +59,10 @@ function getErrorMessage(error: unknown): string {
 export const App: React.FC = () => {
   const isMac = window.avride.platform === 'darwin';
 
-  const [cliStatus, setCliStatus] = useState<CliStatus>({ available: false });
+  const [cliStatus, setCliStatus] = useState<CliStatus>({ available: false, checking: true });
   const [boards, setBoards] = useState<BoardInfo[]>([]);
+  const [isLoadingBoards, setIsLoadingBoards] = useState(false);
+  const [boardsError, setBoardsError] = useState<string | null>(null);
   const [ports, setPorts] = useState<SerialPortInfo[]>([]);
   const [cores, setCores] = useState<InstalledCore[]>([]);
   const [libraries, setLibraries] = useState<InstalledLibrary[]>([]);
@@ -62,9 +75,7 @@ export const App: React.FC = () => {
   const [activePath, setActivePath] = useState<string | null>(null);
   const [cursor, setCursor] = useState({ line: 1, column: 1 });
 
-  const [editorSettings, setEditorSettings] = useState<EditorSettings>(() =>
-    loadJsonSetting('avride.editorSettings', DEFAULT_EDITOR_SETTINGS)
-  );
+  const [editorSettings, setEditorSettings] = useState<EditorSettings>(loadEditorSettings);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [isLiveChecking, setIsLiveChecking] = useState(false);
   const [insertIncludeRequest, setInsertIncludeRequest] = useState<{
@@ -85,6 +96,8 @@ export const App: React.FC = () => {
   const [serialLines, setSerialLines] = useState<Array<{ line: string; timestamp: number }>>([]);
 
   const [modalMode, setModalMode] = useState<'project' | 'file' | 'module' | null>(null);
+  const initialLoadStarted = useRef(false);
+  const boardLoadStarted = useRef(false);
   const [jumpRequest, setJumpRequest] = useState<{
     path: string;
     line: number;
@@ -142,22 +155,63 @@ export const App: React.FC = () => {
     });
   }, []);
 
+  const loadBoards = useCallback(async () => {
+    if (boardLoadStarted.current) return;
+    boardLoadStarted.current = true;
+    setBoardsError(null);
+    setIsLoadingBoards(true);
+    try {
+      setBoards(await window.avride.listAllBoards());
+    } catch (error) {
+      boardLoadStarted.current = false;
+      const message = getErrorMessage(error);
+      setBoardsError(message);
+      setOutputLog((prev) => prev + `\n✕ Failed to list boards: ${message}\n`);
+    } finally {
+      setIsLoadingBoards(false);
+    }
+  }, []);
+
   // Initial bootstrap
   useEffect(() => {
-    (async () => {
-      const [status, allBoards, coreList, libList, starter] = await Promise.all([
-        window.avride.getCliStatus(),
-        window.avride.listAllBoards(),
-        window.avride.listCores(),
-        window.avride.listLibraries(),
-        window.avride.initStarterProject(),
-      ]);
-      setCliStatus(status);
-      setBoards(allBoards);
-      setCores(coreList);
-      setLibraries(libList);
-      await loadProject(starter);
-      await refreshPorts();
+    if (initialLoadStarted.current) return;
+    initialLoadStarted.current = true;
+
+    void (async () => {
+      try {
+        const starter = await window.avride.initStarterProject();
+        await loadProject(starter);
+      } catch (error) {
+        setBottomTab('output');
+        setOutputLog(`✕ Failed to open the starter project: ${getErrorMessage(error)}\n`);
+      }
+    })();
+
+    void (async () => {
+      try {
+        const status = await window.avride.getCliStatus();
+        setCliStatus({ ...status, checking: false });
+        if (!status.available) return;
+
+        try {
+          setCores(await window.avride.listCores());
+        } catch (error) {
+          setOutputLog((prev) => prev + `\n✕ Failed to list board platforms: ${getErrorMessage(error)}\n`);
+        }
+        try {
+          setLibraries(await window.avride.listLibraries());
+        } catch (error) {
+          setOutputLog((prev) => prev + `\n✕ Failed to list libraries: ${getErrorMessage(error)}\n`);
+        }
+        try {
+          await refreshPorts();
+        } catch (error) {
+          setOutputLog((prev) => prev + `\n✕ Failed to list serial ports: ${getErrorMessage(error)}\n`);
+        }
+      } catch (error) {
+        setCliStatus({ available: false, checking: false, error: getErrorMessage(error) });
+        setOutputLog((prev) => prev + `\n✕ Failed to check Arduino CLI: ${getErrorMessage(error)}\n`);
+      }
     })();
   }, [loadProject, refreshPorts]);
 
@@ -335,7 +389,7 @@ export const App: React.FC = () => {
     if (!editorSettings.liveErrorCheck || !project || !cliStatus.available) return;
     if (isCompiling || isUploading) return;
     const codeTabs = tabs.filter((t) => !t.readOnly && /\.(ino|cpp|c|cc|h|hpp)$/i.test(t.path));
-    if (codeTabs.length === 0) return;
+    if (!codeTabs.some((tab) => tab.dirty)) return;
 
     const timer = window.setTimeout(async () => {
       setIsLiveChecking(true);
@@ -359,6 +413,8 @@ export const App: React.FC = () => {
           if (res.flash) setFlash(res.flash);
           if (res.ram) setRam(res.ram);
         }
+      } catch (error) {
+        setOutputLog((prev) => prev + `\n✕ Live check failed: ${getErrorMessage(error)}\n`);
       } finally {
         setIsLiveChecking(false);
       }
@@ -439,6 +495,9 @@ export const App: React.FC = () => {
       <TitleBar
         isMac={isMac}
         boards={boards}
+        isLoadingBoards={isLoadingBoards}
+        boardsError={boardsError}
+        onOpenBoards={loadBoards}
         selectedFqbn={selectedFqbn}
         onSelectFqbn={handleSelectFqbn}
         ports={ports}

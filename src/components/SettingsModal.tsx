@@ -83,7 +83,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           </div>
           <ToggleRow
             label="Live error checking (real compiler)"
-            description="Automatically runs arduino-cli in the background while typing and shows errors immediately."
+            description="Runs the compiler after you pause typing and shows errors in Problems."
             checked={editorSettings.liveErrorCheck}
             onChange={(v) => onChangeEditorSettings({ ...editorSettings, liveErrorCheck: v })}
           />

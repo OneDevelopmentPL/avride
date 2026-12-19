@@ -30,6 +30,8 @@ export interface CompileOutput {
   durationMs: number;
 }
 
+const CLI_QUERY_TIMEOUT_MS = 30_000;
+
 function getCandidateCliPaths(): string[] {
   const isWin = process.platform === 'win32';
   const exe = isWin ? 'arduino-cli.exe' : 'arduino-cli';
@@ -91,8 +93,9 @@ function getCliEnv(): NodeJS.ProcessEnv {
 
 function runCli(
   args: string[],
-  onChunk?: (stream: 'stdout' | 'stderr', text: string) => void
-): Promise<{ code: number; stdout: string; stderr: string }> {
+  onChunk?: (stream: 'stdout' | 'stderr', text: string) => void,
+  timeoutMs?: number
+): Promise<{ code: number; stdout: string; stderr: string; timedOut: boolean }> {
   return new Promise((resolve) => {
     const bin = resolveArduinoCliPath();
     const child = spawn(bin, args, {
@@ -102,6 +105,16 @@ function runCli(
 
     let stdout = '';
     let stderr = '';
+    let timedOut = false;
+    const timeout = timeoutMs
+      ? setTimeout(() => {
+          timedOut = true;
+          const text = `arduino-cli timed out after ${timeoutMs / 1000}s: ${args[0]}\n`;
+          stderr += text;
+          onChunk?.('stderr', text);
+          child.kill();
+        }, timeoutMs)
+      : undefined;
 
     child.stdout.on('data', (chunk: Buffer) => {
       const text = chunk.toString();
@@ -116,20 +129,22 @@ function runCli(
     });
 
     child.on('error', (err) => {
+      if (timeout) clearTimeout(timeout);
       const msg = `Failed to launch arduino-cli (${bin}): ${err.message}\n`;
       stderr += msg;
       onChunk?.('stderr', msg);
-      resolve({ code: 1, stdout, stderr });
+      resolve({ code: 1, stdout, stderr, timedOut: false });
     });
 
     child.on('close', (code) => {
-      resolve({ code: code ?? 1, stdout, stderr });
+      if (timeout) clearTimeout(timeout);
+      resolve({ code: timedOut ? 1 : code ?? 1, stdout, stderr, timedOut });
     });
   });
 }
 
 export async function getCliStatus() {
-  const res = await runCli(['version', '--format', 'json']);
+  const res = await runCli(['version', '--format', 'json'], undefined, CLI_QUERY_TIMEOUT_MS);
   if (res.code !== 0) {
     return {
       available: false,
@@ -153,8 +168,11 @@ export async function getCliStatus() {
 }
 
 export async function listAllBoards() {
-  const res = await runCli(['board', 'listall', '--format', 'json']);
-  if (res.code !== 0) return [];
+  const res = await runCli(['board', 'listall', '--format', 'json'], undefined, CLI_QUERY_TIMEOUT_MS);
+  if (res.code !== 0) {
+    if (res.timedOut) throw new Error(res.stderr.trim());
+    return [];
+  }
   try {
     const parsed = JSON.parse(res.stdout);
     const boards = Array.isArray(parsed.boards) ? parsed.boards : [];
@@ -169,8 +187,11 @@ export async function listAllBoards() {
 }
 
 export async function listConnectedBoards() {
-  const res = await runCli(['board', 'list', '--format', 'json']);
-  if (res.code !== 0) return [];
+  const res = await runCli(['board', 'list', '--format', 'json'], undefined, CLI_QUERY_TIMEOUT_MS);
+  if (res.code !== 0) {
+    if (res.timedOut) throw new Error(res.stderr.trim());
+    return [];
+  }
   try {
     const parsed = JSON.parse(res.stdout);
     const detected = Array.isArray(parsed.detected_ports) ? parsed.detected_ports : [];
@@ -197,8 +218,11 @@ export async function listConnectedBoards() {
 }
 
 export async function listCores() {
-  const res = await runCli(['core', 'list', '--format', 'json']);
-  if (res.code !== 0) return [];
+  const res = await runCli(['core', 'list', '--format', 'json'], undefined, CLI_QUERY_TIMEOUT_MS);
+  if (res.code !== 0) {
+    if (res.timedOut) throw new Error(res.stderr.trim());
+    return [];
+  }
   try {
     const parsed = JSON.parse(res.stdout);
     const platforms = Array.isArray(parsed.platforms) ? parsed.platforms : Array.isArray(parsed) ? parsed : [];
@@ -224,8 +248,11 @@ export async function installCore(
 }
 
 export async function listLibraries() {
-  const res = await runCli(['lib', 'list', '--format', 'json']);
-  if (res.code !== 0) return [];
+  const res = await runCli(['lib', 'list', '--format', 'json'], undefined, CLI_QUERY_TIMEOUT_MS);
+  if (res.code !== 0) {
+    if (res.timedOut) throw new Error(res.stderr.trim());
+    return [];
+  }
   try {
     const parsed = JSON.parse(res.stdout);
     const libs = Array.isArray(parsed.installed_libraries) ? parsed.installed_libraries : [];
@@ -408,6 +435,46 @@ export async function uninstallLibrary(
 }
 
 let activeLiveCheckChild: ReturnType<typeof spawn> | null = null;
+let liveCheckGeneration = 0;
+
+function cancelLiveCheck(): void {
+  liveCheckGeneration++;
+  activeLiveCheckChild?.kill('SIGTERM');
+  activeLiveCheckChild = null;
+}
+
+async function copyProjectTree(
+  src: string,
+  dst: string,
+  generation: number
+): Promise<boolean> {
+  if (generation !== liveCheckGeneration) return false;
+  await fs.promises.mkdir(dst, { recursive: true });
+
+  for (const entry of await fs.promises.readdir(src, { withFileTypes: true })) {
+    if (generation !== liveCheckGeneration) return false;
+    if (entry.name.startsWith('.') || entry.name === 'build') continue;
+
+    const sourcePath = path.join(src, entry.name);
+    const destinationPath = path.join(dst, entry.name);
+    if (entry.isDirectory()) {
+      if (!(await copyProjectTree(sourcePath, destinationPath, generation))) return false;
+    } else if (entry.isFile()) {
+      await fs.promises.copyFile(sourcePath, destinationPath);
+    }
+  }
+
+  return generation === liveCheckGeneration;
+}
+
+function removeLiveCheckDirs(liveWorkspaceDir: string, liveBuildDir: string): void {
+  void Promise.all([
+    fs.promises.rm(liveWorkspaceDir, { recursive: true, force: true }),
+    fs.promises.rm(liveBuildDir, { recursive: true, force: true }),
+  ]).catch((error: unknown) => {
+    console.error('Failed to clean live-check temporary files:', error);
+  });
+}
 
 export async function liveCheckProject(
   projectPath: string,
@@ -416,50 +483,49 @@ export async function liveCheckProject(
   fqbn: string,
   warningsAll: boolean
 ): Promise<{ cancelled?: boolean; diagnostics: CliDiagnostic[]; flash?: MemorySection; ram?: MemorySection }> {
-  if (activeLiveCheckChild) {
-    try {
-      activeLiveCheckChild.kill('SIGTERM');
-    } catch {
-      // ignore
-    }
-    activeLiveCheckChild = null;
-  }
+  cancelLiveCheck();
+  const generation = liveCheckGeneration;
 
   const safeName = projectName.replace(/[^a-zA-Z0-9_-]/g, '_') || 'sketch';
-  const liveSketchDir = path.join(os.tmpdir(), 'avride-live-src', safeName);
-  const liveBuildDir = path.join(os.tmpdir(), 'avride-live-build', safeName);
-  fs.mkdirSync(liveSketchDir, { recursive: true });
-  fs.mkdirSync(liveBuildDir, { recursive: true });
+  const liveId = `${safeName}-${process.pid}-${generation}`;
+  const liveWorkspaceDir = path.join(os.tmpdir(), 'avride-live-src', liveId);
+  const liveSketchDir = path.join(liveWorkspaceDir, safeName);
+  const liveBuildDir = path.join(os.tmpdir(), 'avride-live-build', liveId);
 
-  // Copy real project files into mirror directory (skipping build/hidden)
-  if (fs.existsSync(projectPath)) {
-    const copyRecursive = (src: string, dst: string) => {
-      fs.mkdirSync(dst, { recursive: true });
-      for (const entry of fs.readdirSync(src, { withFileTypes: true })) {
-        if (entry.name.startsWith('.') || entry.name === 'build') continue;
-        const s = path.join(src, entry.name);
-        const d = path.join(dst, entry.name);
-        if (entry.isDirectory()) copyRecursive(s, d);
-        else fs.copyFileSync(s, d);
-      }
-    };
-    copyRecursive(projectPath, liveSketchDir);
-  }
-
-  // Overlay unsaved open editor buffers
-  for (const uf of unsavedFiles) {
-    if (!uf.relativePath) continue;
-    const target = path.join(liveSketchDir, uf.relativePath);
-    const relativeTarget = path.relative(liveSketchDir, path.resolve(target));
-    if (
-      relativeTarget === '..' ||
-      relativeTarget.startsWith(`..${path.sep}`) ||
-      path.isAbsolute(relativeTarget)
-    ) {
-      throw new Error('Unsaved file path is outside the project');
+  try {
+    if (!(await copyProjectTree(projectPath, liveSketchDir, generation))) {
+      removeLiveCheckDirs(liveWorkspaceDir, liveBuildDir);
+      return { cancelled: true, diagnostics: [] };
     }
-    fs.mkdirSync(path.dirname(target), { recursive: true });
-    fs.writeFileSync(target, uf.content, 'utf-8');
+
+    for (const uf of unsavedFiles) {
+      if (generation !== liveCheckGeneration) {
+        removeLiveCheckDirs(liveWorkspaceDir, liveBuildDir);
+        return { cancelled: true, diagnostics: [] };
+      }
+      if (!uf.relativePath) continue;
+
+      const target = path.resolve(liveSketchDir, uf.relativePath);
+      const relativeTarget = path.relative(liveSketchDir, target);
+      if (
+        relativeTarget === '..' ||
+        relativeTarget.startsWith(`..${path.sep}`) ||
+        path.isAbsolute(relativeTarget)
+      ) {
+        throw new Error('Unsaved file path is outside the project');
+      }
+      await fs.promises.mkdir(path.dirname(target), { recursive: true });
+      await fs.promises.writeFile(target, uf.content, 'utf-8');
+    }
+
+    if (generation !== liveCheckGeneration) {
+      removeLiveCheckDirs(liveWorkspaceDir, liveBuildDir);
+      return { cancelled: true, diagnostics: [] };
+    }
+    await fs.promises.mkdir(liveBuildDir, { recursive: true });
+  } catch (error) {
+    removeLiveCheckDirs(liveWorkspaceDir, liveBuildDir);
+    throw error;
   }
 
   const args = [
@@ -475,7 +541,7 @@ export async function liveCheckProject(
     liveSketchDir,
   ];
 
-  return new Promise((resolve) => {
+  return new Promise((resolve, reject) => {
     const bin = resolveArduinoCliPath();
     const child = spawn(bin, args, {
       env: getCliEnv(),
@@ -485,7 +551,11 @@ export async function liveCheckProject(
 
     let stdout = '';
     let stderr = '';
-    let cancelled = false;
+    let timedOut = false;
+    const timeout = setTimeout(() => {
+      timedOut = true;
+      child.kill('SIGTERM');
+    }, 120_000);
 
     child.stdout.on('data', (chunk: Buffer) => {
       stdout += chunk.toString();
@@ -494,14 +564,23 @@ export async function liveCheckProject(
       stderr += chunk.toString();
     });
 
-    child.on('error', () => {
+    child.on('error', (error) => {
+      clearTimeout(timeout);
       if (activeLiveCheckChild === child) activeLiveCheckChild = null;
-      resolve({ diagnostics: [] });
+      removeLiveCheckDirs(liveWorkspaceDir, liveBuildDir);
+      reject(new Error(`Failed to launch arduino-cli (${bin}): ${error.message}`));
     });
 
     child.on('close', (code, signal) => {
+      clearTimeout(timeout);
       if (activeLiveCheckChild === child) activeLiveCheckChild = null;
-      if (signal === 'SIGTERM' || cancelled) {
+      if (timedOut) {
+        removeLiveCheckDirs(liveWorkspaceDir, liveBuildDir);
+        reject(new Error('Live check timed out after 120 seconds'));
+        return;
+      }
+      if (signal === 'SIGTERM' || generation !== liveCheckGeneration) {
+        removeLiveCheckDirs(liveWorkspaceDir, liveBuildDir);
         resolve({ cancelled: true, diagnostics: [] });
         return;
       }
@@ -519,6 +598,30 @@ export async function liveCheckProject(
         compilerErr = [parsed.compiler_err || builder.compiler_err || '', stderr]
           .filter(Boolean)
           .join('\n');
+
+        if (Array.isArray(builder.diagnostics)) {
+          diagnostics = builder.diagnostics.map(
+            (diagnostic: {
+              severity?: string;
+              message?: string;
+              file?: string;
+              line?: number;
+              column?: number;
+            }) => ({
+              file: diagnostic.file || '',
+              line: diagnostic.line || 1,
+              column: diagnostic.column || 1,
+              severity:
+                diagnostic.severity?.toUpperCase() === 'ERROR'
+                  ? 'error'
+                  : diagnostic.severity?.toUpperCase() === 'WARNING'
+                    ? 'warning'
+                    : 'info',
+              message: diagnostic.message || '',
+              source: 'compiler' as const,
+            })
+          );
+        }
 
         const sections = builder.executable_sections_size || builder.executable_sections;
         if (Array.isArray(sections)) {
@@ -544,33 +647,43 @@ export async function liveCheckProject(
         compilerOut = stdout;
       }
 
-      let realLiveDir = path.resolve(liveSketchDir);
-      try {
-        realLiveDir = fs.realpathSync(liveSketchDir);
-      } catch {
-        // fallback to path.resolve
-      }
-
       const norm = (p: string) =>
         process.platform === 'win32' ? p.replace(/\\/g, '/').toLowerCase() : p;
       const liveDirNorm = norm(path.resolve(liveSketchDir));
-      const realLiveDirNorm = norm(realLiveDir);
 
-      diagnostics = parseGccDiagnostics(`${compilerErr}\n${compilerOut}`).map((d) => {
-        let resolvedFile = path.resolve(d.file);
-        try {
-          if (fs.existsSync(d.file)) resolvedFile = fs.realpathSync(d.file);
-        } catch {
-          // keep resolvedFile
-        }
+      if (diagnostics.length === 0) {
+        diagnostics = parseGccDiagnostics(`${compilerErr}\n${compilerOut}`);
+      }
+      if (code !== 0 && diagnostics.length === 0) {
+        const failureMessage = [compilerErr, compilerOut]
+          .filter(Boolean)
+          .join('\n')
+          .split(/\r?\n/)
+          .filter(Boolean)
+          .at(-1);
+        diagnostics.push({
+          file: '',
+          line: 1,
+          column: 1,
+          severity: 'error',
+          message: failureMessage || `arduino-cli exited with code ${code ?? 'unknown'}`,
+          source: 'compiler',
+        });
+      }
+
+      diagnostics = diagnostics.map((d) => {
+        if (!d.file) return d;
+        const resolvedFile = path.isAbsolute(d.file)
+          ? path.resolve(d.file)
+          : path.resolve(liveSketchDir, d.file);
         const fNorm = norm(resolvedFile);
-        if (fNorm.startsWith(realLiveDirNorm)) {
-          const rel = path.relative(realLiveDir, resolvedFile);
-          return { ...d, file: path.join(projectPath, rel) };
-        }
-        if (fNorm.startsWith(liveDirNorm)) {
-          const rel = path.relative(path.resolve(liveSketchDir), resolvedFile);
-          return { ...d, file: path.join(projectPath, rel) };
+        const relative = path.relative(liveDirNorm, fNorm);
+        if (
+          relative !== '..' &&
+          !relative.startsWith(`..${path.sep}`) &&
+          !path.isAbsolute(relative)
+        ) {
+          return { ...d, file: path.join(projectPath, relative) };
         }
         // Fallback: match by basename if path is inside avride-live-src
         if (d.file.includes('avride-live-src')) {
@@ -585,14 +698,12 @@ export async function liveCheckProject(
       );
 
       if (code === 0 && diagnostics.length === 0) {
+        removeLiveCheckDirs(liveWorkspaceDir, liveBuildDir);
         resolve({ diagnostics: [], flash, ram });
       } else {
+        removeLiveCheckDirs(liveWorkspaceDir, liveBuildDir);
         resolve({ diagnostics, flash, ram });
       }
-    });
-
-    child.on('exit', (_code, signal) => {
-      if (signal === 'SIGTERM') cancelled = true;
     });
   });
 }
@@ -646,6 +757,7 @@ export async function compileProject(
   warningsAll: boolean,
   onChunk?: (stream: 'stdout' | 'stderr', text: string) => void
 ): Promise<CompileOutput> {
+  cancelLiveCheck();
   const start = Date.now();
   const buildPath = getBuildDirForProject(projectPath);
   fs.mkdirSync(buildPath, { recursive: true });
@@ -755,6 +867,7 @@ export async function uploadProject(
   port: string,
   onChunk?: (stream: 'stdout' | 'stderr', text: string) => void
 ) {
+  cancelLiveCheck();
   const start = Date.now();
   const buildPath = getBuildDirForProject(projectPath);
   const args = ['upload', '-p', port, '--fqbn', fqbn, '--input-dir', buildPath, projectPath];

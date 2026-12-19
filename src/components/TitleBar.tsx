@@ -14,6 +14,9 @@ import { BoardPicker } from './BoardPicker';
 interface TitleBarProps {
   isMac: boolean;
   boards: BoardInfo[];
+  isLoadingBoards: boolean;
+  boardsError: string | null;
+  onOpenBoards: () => void;
   selectedFqbn: string;
   onSelectFqbn: (fqbn: string) => void;
   ports: SerialPortInfo[];
@@ -32,6 +35,9 @@ interface TitleBarProps {
 export const TitleBar: React.FC<TitleBarProps> = ({
   isMac,
   boards,
+  isLoadingBoards,
+  boardsError,
+  onOpenBoards,
   selectedFqbn,
   onSelectFqbn,
   ports,
@@ -79,6 +85,9 @@ export const TitleBar: React.FC<TitleBarProps> = ({
       <div className="titlebar-group">
         <BoardPicker
           boards={boards}
+          isLoadingBoards={isLoadingBoards}
+          boardsError={boardsError}
+          onOpenBoards={onOpenBoards}
           ports={ports}
           selectedFqbn={selectedFqbn}
           onSelectFqbn={onSelectFqbn}
