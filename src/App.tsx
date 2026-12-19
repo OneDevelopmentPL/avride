@@ -78,6 +78,9 @@ export const App: React.FC = () => {
   const [editorSettings, setEditorSettings] = useState<EditorSettings>(loadEditorSettings);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [isLiveChecking, setIsLiveChecking] = useState(false);
+  const liveCheckInFlight = useRef(false);
+  const liveCheckNeedsRerun = useRef(false);
+  const [liveCheckRevision, setLiveCheckRevision] = useState(0);
   const [insertIncludeRequest, setInsertIncludeRequest] = useState<{
     header: string;
     nonce: number;
@@ -390,8 +393,17 @@ export const App: React.FC = () => {
     if (isCompiling || isUploading) return;
     const codeTabs = tabs.filter((t) => !t.readOnly && /\.(ino|cpp|c|cc|h|hpp)$/i.test(t.path));
     if (!codeTabs.some((tab) => tab.dirty)) return;
+    if (liveCheckInFlight.current) {
+      liveCheckNeedsRerun.current = true;
+      return;
+    }
 
     const timer = window.setTimeout(async () => {
+      if (liveCheckInFlight.current) {
+        liveCheckNeedsRerun.current = true;
+        return;
+      }
+      liveCheckInFlight.current = true;
       setIsLiveChecking(true);
       try {
         const unsavedFiles = codeTabs.map((t) => {
@@ -416,7 +428,12 @@ export const App: React.FC = () => {
       } catch (error) {
         setOutputLog((prev) => prev + `\n✕ Live check failed: ${getErrorMessage(error)}\n`);
       } finally {
+        liveCheckInFlight.current = false;
         setIsLiveChecking(false);
+        if (liveCheckNeedsRerun.current) {
+          liveCheckNeedsRerun.current = false;
+          setLiveCheckRevision((revision) => revision + 1);
+        }
       }
     }, editorSettings.liveCheckDelayMs);
 
@@ -431,6 +448,7 @@ export const App: React.FC = () => {
     cliStatus.available,
     isCompiling,
     isUploading,
+    liveCheckRevision,
   ]);
 
   const handleSelectFqbn = async (fqbn: string) => {

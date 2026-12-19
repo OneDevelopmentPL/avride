@@ -31,6 +31,7 @@ export interface CompileOutput {
 }
 
 const CLI_QUERY_TIMEOUT_MS = 30_000;
+const MAX_LIVE_CHECK_OUTPUT_BYTES = 32 * 1024 * 1024;
 
 function getCandidateCliPaths(): string[] {
   const isWin = process.platform === 'win32';
@@ -439,8 +440,41 @@ let liveCheckGeneration = 0;
 
 function cancelLiveCheck(): void {
   liveCheckGeneration++;
-  activeLiveCheckChild?.kill('SIGTERM');
+  if (activeLiveCheckChild) terminateLiveCheckProcess(activeLiveCheckChild);
   activeLiveCheckChild = null;
+}
+
+function terminateLiveCheckProcess(child: ReturnType<typeof spawn>): void {
+  if (process.platform === 'win32' && child.pid) {
+    const killer = spawn('taskkill', ['/pid', String(child.pid), '/t', '/f'], {
+      windowsHide: true,
+      stdio: 'ignore',
+    });
+    killer.on('error', (error) => {
+      console.error('Failed to terminate the live-check process tree:', error);
+      child.kill('SIGTERM');
+    });
+    killer.on('close', (code) => {
+      if (code !== 0 && child.exitCode === null && child.signalCode === null) {
+        child.kill('SIGTERM');
+      }
+    });
+    return;
+  }
+
+  if (child.pid) {
+    try {
+      process.kill(-child.pid, 'SIGTERM');
+      return;
+    } catch (error) {
+      const code =
+        typeof error === 'object' && error !== null && 'code' in error ? error.code : undefined;
+      if (code !== 'ESRCH') {
+        console.error('Failed to terminate the live-check process group:', error);
+      }
+    }
+  }
+  child.kill('SIGTERM');
 }
 
 async function copyProjectTree(
@@ -467,11 +501,8 @@ async function copyProjectTree(
   return generation === liveCheckGeneration;
 }
 
-function removeLiveCheckDirs(liveWorkspaceDir: string, liveBuildDir: string): void {
-  void Promise.all([
-    fs.promises.rm(liveWorkspaceDir, { recursive: true, force: true }),
-    fs.promises.rm(liveBuildDir, { recursive: true, force: true }),
-  ]).catch((error: unknown) => {
+function removeLiveCheckWorkspace(liveWorkspaceDir: string): void {
+  void fs.promises.rm(liveWorkspaceDir, { recursive: true, force: true }).catch((error: unknown) => {
     console.error('Failed to clean live-check temporary files:', error);
   });
 }
@@ -490,17 +521,22 @@ export async function liveCheckProject(
   const liveId = `${safeName}-${process.pid}-${generation}`;
   const liveWorkspaceDir = path.join(os.tmpdir(), 'avride-live-src', liveId);
   const liveSketchDir = path.join(liveWorkspaceDir, safeName);
-  const liveBuildDir = path.join(os.tmpdir(), 'avride-live-build', liveId);
+  const safeFqbn = fqbn.replace(/[^a-zA-Z0-9_-]/g, '_');
+  const liveBuildDir = path.join(
+    os.tmpdir(),
+    'avride-live-build',
+    `${safeName}-${safeFqbn}-${process.pid}`
+  );
 
   try {
     if (!(await copyProjectTree(projectPath, liveSketchDir, generation))) {
-      removeLiveCheckDirs(liveWorkspaceDir, liveBuildDir);
+      removeLiveCheckWorkspace(liveWorkspaceDir);
       return { cancelled: true, diagnostics: [] };
     }
 
     for (const uf of unsavedFiles) {
       if (generation !== liveCheckGeneration) {
-        removeLiveCheckDirs(liveWorkspaceDir, liveBuildDir);
+        removeLiveCheckWorkspace(liveWorkspaceDir);
         return { cancelled: true, diagnostics: [] };
       }
       if (!uf.relativePath) continue;
@@ -519,12 +555,12 @@ export async function liveCheckProject(
     }
 
     if (generation !== liveCheckGeneration) {
-      removeLiveCheckDirs(liveWorkspaceDir, liveBuildDir);
+      removeLiveCheckWorkspace(liveWorkspaceDir);
       return { cancelled: true, diagnostics: [] };
     }
     await fs.promises.mkdir(liveBuildDir, { recursive: true });
   } catch (error) {
-    removeLiveCheckDirs(liveWorkspaceDir, liveBuildDir);
+    removeLiveCheckWorkspace(liveWorkspaceDir);
     throw error;
   }
 
@@ -546,28 +582,45 @@ export async function liveCheckProject(
     const child = spawn(bin, args, {
       env: getCliEnv(),
       windowsHide: true,
+      detached: process.platform !== 'win32',
     });
     activeLiveCheckChild = child;
 
     let stdout = '';
     let stderr = '';
+    let outputBytes = 0;
+    let outputLimitExceeded = false;
     let timedOut = false;
     const timeout = setTimeout(() => {
       timedOut = true;
-      child.kill('SIGTERM');
+      terminateLiveCheckProcess(child);
     }, 120_000);
 
     child.stdout.on('data', (chunk: Buffer) => {
+      if (outputLimitExceeded) return;
+      if (outputBytes + chunk.length > MAX_LIVE_CHECK_OUTPUT_BYTES) {
+        outputLimitExceeded = true;
+        terminateLiveCheckProcess(child);
+        return;
+      }
+      outputBytes += chunk.length;
       stdout += chunk.toString();
     });
     child.stderr.on('data', (chunk: Buffer) => {
+      if (outputLimitExceeded) return;
+      if (outputBytes + chunk.length > MAX_LIVE_CHECK_OUTPUT_BYTES) {
+        outputLimitExceeded = true;
+        terminateLiveCheckProcess(child);
+        return;
+      }
+      outputBytes += chunk.length;
       stderr += chunk.toString();
     });
 
     child.on('error', (error) => {
       clearTimeout(timeout);
       if (activeLiveCheckChild === child) activeLiveCheckChild = null;
-      removeLiveCheckDirs(liveWorkspaceDir, liveBuildDir);
+      removeLiveCheckWorkspace(liveWorkspaceDir);
       reject(new Error(`Failed to launch arduino-cli (${bin}): ${error.message}`));
     });
 
@@ -575,12 +628,17 @@ export async function liveCheckProject(
       clearTimeout(timeout);
       if (activeLiveCheckChild === child) activeLiveCheckChild = null;
       if (timedOut) {
-        removeLiveCheckDirs(liveWorkspaceDir, liveBuildDir);
+        removeLiveCheckWorkspace(liveWorkspaceDir);
         reject(new Error('Live check timed out after 120 seconds'));
         return;
       }
+      if (outputLimitExceeded) {
+        removeLiveCheckWorkspace(liveWorkspaceDir);
+        reject(new Error('Live check exceeded the 32 MB compiler output limit'));
+        return;
+      }
       if (signal === 'SIGTERM' || generation !== liveCheckGeneration) {
-        removeLiveCheckDirs(liveWorkspaceDir, liveBuildDir);
+        removeLiveCheckWorkspace(liveWorkspaceDir);
         resolve({ cancelled: true, diagnostics: [] });
         return;
       }
@@ -698,10 +756,10 @@ export async function liveCheckProject(
       );
 
       if (code === 0 && diagnostics.length === 0) {
-        removeLiveCheckDirs(liveWorkspaceDir, liveBuildDir);
+        removeLiveCheckWorkspace(liveWorkspaceDir);
         resolve({ diagnostics: [], flash, ram });
       } else {
-        removeLiveCheckDirs(liveWorkspaceDir, liveBuildDir);
+        removeLiveCheckWorkspace(liveWorkspaceDir);
         resolve({ diagnostics, flash, ram });
       }
     });
