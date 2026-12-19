@@ -220,7 +220,14 @@ export const App: React.FC = () => {
 
   // Re-index installed & built-in core libraries whenever board changes
   useEffect(() => {
-    window.avride.indexLibraries(selectedFqbn).then(setIndexedLibraries);
+    void window.avride
+      .indexLibraries(selectedFqbn)
+      .then(setIndexedLibraries)
+      .catch((error: unknown) => {
+        const message = getErrorMessage(error);
+        console.error('Failed to index Arduino libraries:', error);
+        setOutputLog((prev) => prev + `\n✕ Failed to index Arduino libraries: ${message}\n`);
+      });
   }, [selectedFqbn]);
 
   // Subscribe to IPC streams

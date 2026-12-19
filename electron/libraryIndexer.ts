@@ -1,7 +1,6 @@
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import { getIsolatedUserDir } from './arduinoCli';
 
 export interface IndexedMethod {
   name: string;
@@ -38,40 +37,74 @@ function getArduinoDataDir(): string {
   return path.join(os.homedir(), '.arduino15');
 }
 
-function collectLibraryRoots(fqbn?: string): Array<{ libName: string; dir: string }> {
+function isMissingPathError(error: unknown): boolean {
+  return (
+    typeof error === 'object' &&
+    error !== null &&
+    'code' in error &&
+    (error.code === 'ENOENT' || error.code === 'ENOTDIR')
+  );
+}
+
+function isPermissionError(error: unknown): boolean {
+  return (
+    typeof error === 'object' &&
+    error !== null &&
+    'code' in error &&
+    (error.code === 'EACCES' || error.code === 'EPERM')
+  );
+}
+
+async function readDirectory(dir: string): Promise<fs.Dirent[] | null> {
+  try {
+    return await fs.promises.readdir(dir, { withFileTypes: true });
+  } catch (error) {
+    if (isMissingPathError(error)) return null;
+    throw error;
+  }
+}
+
+async function collectLibraryRoots(
+  fqbn?: string
+): Promise<Array<{ libName: string; dir: string }>> {
   const roots: Array<{ libName: string; dir: string }> = [];
 
   // 1. User-installed libraries in AvrIDE's isolated directory
-  const userLibsDir = path.join(getIsolatedUserDir(), 'libraries');
-  if (fs.existsSync(userLibsDir)) {
-    for (const entry of fs.readdirSync(userLibsDir, { withFileTypes: true })) {
-      if (entry.isDirectory() && !entry.name.startsWith('.')) {
-        roots.push({ libName: entry.name, dir: path.join(userLibsDir, entry.name) });
-      }
+  const userLibsDir = path.join(
+    os.homedir(),
+    'Documents',
+    'AvrIDE',
+    '.arduino-user',
+    'libraries'
+  );
+  for (const entry of (await readDirectory(userLibsDir)) || []) {
+    if (entry.isDirectory() && !entry.name.startsWith('.')) {
+      roots.push({ libName: entry.name, dir: path.join(userLibsDir, entry.name) });
     }
   }
 
   // 2. Built-in core libraries from Arduino15/packages
   const packagesDir = path.join(getArduinoDataDir(), 'packages');
-  if (fs.existsSync(packagesDir)) {
+  const vendors = await readDirectory(packagesDir);
+  if (vendors) {
     const fqbnParts = (fqbn || '').split(':');
     const targetVendor = fqbnParts[0];
     const targetArch = fqbnParts[1];
 
-    for (const vendor of fs.readdirSync(packagesDir, { withFileTypes: true })) {
+    for (const vendor of vendors) {
       if (!vendor.isDirectory()) continue;
       if (targetVendor && vendor.name !== targetVendor) continue;
 
       const hwDir = path.join(packagesDir, vendor.name, 'hardware');
-      if (!fs.existsSync(hwDir)) continue;
+      const architectures = await readDirectory(hwDir);
+      if (!architectures) continue;
 
-      for (const arch of fs.readdirSync(hwDir, { withFileTypes: true })) {
+      for (const arch of architectures) {
         if (!arch.isDirectory()) continue;
         if (targetArch && arch.name !== targetArch) continue;
 
         const archDir = path.join(hwDir, arch.name);
-        const versions = fs
-          .readdirSync(archDir, { withFileTypes: true })
+        const versions = ((await readDirectory(archDir)) || [])
           .filter((d) => d.isDirectory())
           .map((d) => d.name)
           .sort();
@@ -79,9 +112,10 @@ function collectLibraryRoots(fqbn?: string): Array<{ libName: string; dir: strin
         if (!latestVer) continue;
 
         const libsDir = path.join(archDir, latestVer, 'libraries');
-        if (!fs.existsSync(libsDir)) continue;
+        const libraries = await readDirectory(libsDir);
+        if (!libraries) continue;
 
-        for (const lib of fs.readdirSync(libsDir, { withFileTypes: true })) {
+        for (const lib of libraries) {
           if (lib.isDirectory() && !lib.name.startsWith('.')) {
             roots.push({ libName: lib.name, dir: path.join(libsDir, lib.name) });
           }
@@ -93,22 +127,16 @@ function collectLibraryRoots(fqbn?: string): Array<{ libName: string; dir: strin
   return roots;
 }
 
-function findHeaderFiles(libDir: string): string[] {
+async function findHeaderFiles(libDir: string): Promise<string[]> {
   const results: string[] = [];
   const srcDir = path.join(libDir, 'src');
-  const searchDirs = fs.existsSync(srcDir) ? [srcDir] : [libDir];
+  const srcEntries = await readDirectory(srcDir);
+  const entries = srcEntries || (await readDirectory(libDir)) || [];
 
-  for (const dir of searchDirs) {
-    let entries: fs.Dirent[];
-    try {
-      entries = fs.readdirSync(dir, { withFileTypes: true });
-    } catch {
-      continue;
-    }
-    for (const entry of entries) {
-      if (entry.isFile() && /\.(h|hpp)$/i.test(entry.name)) {
-        results.push(path.join(dir, entry.name));
-      }
+  const searchDir = srcEntries ? srcDir : libDir;
+  for (const entry of entries) {
+    if (entry.isFile() && /\.(h|hpp)$/i.test(entry.name)) {
+      results.push(path.join(searchDir, entry.name));
     }
   }
   return results;
@@ -299,8 +327,8 @@ function parseHeaderFile(
   }
 }
 
-export function indexInstalledLibraries(fqbn?: string): LibrarySymbolIndex {
-  const roots = collectLibraryRoots(fqbn);
+export async function indexInstalledLibraries(fqbn?: string): Promise<LibrarySymbolIndex> {
+  const roots = await collectLibraryRoots(fqbn);
   const headersSet = new Set<string>();
   const classes: Record<string, IndexedMethod[]> = {};
   const globals: Record<string, string> = {};
@@ -310,14 +338,15 @@ export function indexInstalledLibraries(fqbn?: string): LibrarySymbolIndex {
   const seenConst = new Set<string>();
 
   for (const { libName, dir } of roots) {
-    const headerFiles = findHeaderFiles(dir);
+    const headerFiles = await findHeaderFiles(dir);
     for (const hPath of headerFiles) {
       headersSet.add(path.basename(hPath));
       try {
-        const content = fs.readFileSync(hPath, 'utf-8');
+        const content = await fs.promises.readFile(hPath, 'utf-8');
         parseHeaderFile(content, libName, classes, globals, functions, constants, seenFn, seenConst);
-      } catch {
-        // skip unreadable header
+      } catch (error) {
+        if (isMissingPathError(error) || isPermissionError(error)) continue;
+        throw error;
       }
     }
   }
