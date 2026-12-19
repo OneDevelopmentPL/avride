@@ -5,6 +5,7 @@ import {
   browseLibraryRegistry,
   compileProject,
   getCliStatus,
+  installCore,
   installLibrary,
   listAllBoards,
   listConnectedBoards,
@@ -148,6 +149,7 @@ function emitCliOutput(stream: 'stdout' | 'stderr', text: string) {
 ipcMain.handle('cli:status', () => getCliStatus());
 ipcMain.handle('cli:boards', () => listAllBoards());
 ipcMain.handle('cli:cores', () => listCores());
+ipcMain.handle('cli:installCore', (_e, coreId: string) => installCore(coreId, emitCliOutput));
 ipcMain.handle('cli:libs', () => listLibraries());
 ipcMain.handle('cli:searchLibs', (_e, query: string) => searchLibraries(query));
 ipcMain.handle('cli:browseRegistry', (_e, query: string, offset: number, limit: number) =>

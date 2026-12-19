@@ -22,6 +22,11 @@ mac:
         - arm64
         - x64
 win:
+  extraResources:
+    - from: .cache/arduino-cli-1.6.1/arduino-cli.exe
+      to: arduino-cli/arduino-cli.exe
+    - from: .cache/arduino-cli-1.6.1/LICENSE.txt
+      to: arduino-cli/LICENSE.txt
   target:
     - target: nsis
       arch:

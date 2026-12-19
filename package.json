@@ -1,6 +1,6 @@
 {
   "name": "avride",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Lightweight, best-practice Arduino IDE built with Electron and Monaco",
   "main": "dist-electron/main.js",
   "scripts": {
@@ -8,7 +8,7 @@
     "build": "tsc -p tsconfig.json && vite build && tsc -p tsconfig.node.json",
     "preview": "npm run build && electron .",
     "package:mac": "npm run build && electron-builder --mac",
-    "package:win": "npm run build && electron-builder --win",
+    "package:win": "node scripts/prepare-arduino-cli.mjs && npm run build && electron-builder --win",
     "typecheck": "tsc --noEmit && tsc -p tsconfig.node.json --noEmit",
     "test": "npm run build && node --test tests/*.test.cjs"
   },
@@ -28,6 +28,7 @@
     "concurrently": "^9.1.2",
     "electron": "^34.0.0",
     "electron-builder": "^25.1.8",
+    "extract-zip": "^2.0.1",
     "typescript": "^5.7.2",
     "vite": "^6.0.6",
     "wait-on": "^8.0.1"

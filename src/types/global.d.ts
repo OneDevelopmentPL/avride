@@ -20,6 +20,7 @@ export interface AvrideApi {
   listAllBoards: () => Promise<BoardInfo[]>;
   listPorts: () => Promise<SerialPortInfo[]>;
   listCores: () => Promise<InstalledCore[]>;
+  installCore: (coreId: string) => Promise<{ success: boolean; stdout: string; stderr: string }>;
   listLibraries: () => Promise<InstalledLibrary[]>;
   searchLibraries: (query: string) => Promise<RegistryLibrary[]>;
   browseRegistry: (

@@ -10,6 +10,7 @@ const avrideApi = {
   listAllBoards: () => ipcRenderer.invoke('cli:boards'),
   listPorts: () => ipcRenderer.invoke('cli:ports'),
   listCores: () => ipcRenderer.invoke('cli:cores'),
+  installCore: (coreId: string) => ipcRenderer.invoke('cli:installCore', coreId),
   listLibraries: () => ipcRenderer.invoke('cli:libs'),
   searchLibraries: (query: string) => ipcRenderer.invoke('cli:searchLibs', query),
   browseRegistry: (query = '', offset = 0, limit = 100) =>

@@ -36,6 +36,9 @@ function getCandidateCliPaths(): string[] {
   const candidates: string[] = [exe];
 
   if (isWin) {
+    if (process.resourcesPath) {
+      candidates.unshift(path.join(process.resourcesPath, 'arduino-cli', exe));
+    }
     const localAppData = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
     const programFiles = process.env.ProgramFiles || 'C:\\Program Files';
     candidates.push(
@@ -208,6 +211,16 @@ export async function listCores() {
   } catch {
     return [];
   }
+}
+
+export async function installCore(
+  coreId: string,
+  onChunk?: (stream: 'stdout' | 'stderr', text: string) => void
+) {
+  const trimmed = coreId.trim();
+  if (!trimmed) throw new Error('Platform ID is required');
+  const res = await runCli(['core', 'install', trimmed], onChunk);
+  return { success: res.code === 0, stdout: res.stdout, stderr: res.stderr };
 }
 
 export async function listLibraries() {

@@ -28,6 +28,7 @@ interface SidebarProps {
   onNewFile: () => void;
   onNewModule: () => void;
   cores: InstalledCore[];
+  onInstallCore: (coreId: string) => Promise<void>;
   libraries: InstalledLibrary[];
   onInstallLibrary: (name: string, version?: string) => Promise<void>;
   onUninstallLibrary: (name: string) => Promise<void>;
@@ -44,6 +45,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onNewFile,
   onNewModule,
   cores,
+  onInstallCore,
   libraries,
   onInstallLibrary,
   onUninstallLibrary,
@@ -60,6 +62,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
   const [searching, setSearching] = useState(false);
   const [updatingIndex, setUpdatingIndex] = useState(false);
   const [busyLib, setBusyLib] = useState<string | null>(null);
+  const [coreId, setCoreId] = useState('arduino:avr');
+  const [isInstallingCore, setIsInstallingCore] = useState(false);
+  const [coreInstallError, setCoreInstallError] = useState('');
 
   const installedNames = useMemo(
     () => new Set(libraries.map((l) => l.name.toLowerCase())),
@@ -120,6 +125,20 @@ export const Sidebar: React.FC<SidebarProps> = ({
       await loadRegistry(libQuery, 0, false);
     } finally {
       setUpdatingIndex(false);
+    }
+  };
+
+  const handleInstallCore = async () => {
+    const trimmed = coreId.trim();
+    if (!trimmed) return;
+    setCoreInstallError('');
+    setIsInstallingCore(true);
+    try {
+      await onInstallCore(trimmed);
+    } catch (error) {
+      setCoreInstallError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setIsInstallingCore(false);
     }
   };
 
@@ -229,22 +248,52 @@ export const Sidebar: React.FC<SidebarProps> = ({
       )}
 
       {tab === 'cores' && (
-        <div className="sidebar-list" style={{ paddingTop: 8 }}>
-          {cores.length === 0 ? (
-            <div style={{ padding: 10, color: '#64748b', fontSize: 12 }}>
-              No installed cores found. Run `arduino-cli core install arduino:avr`.
+        <div style={{ display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0 }}>
+          <div style={{ padding: 8, borderBottom: '1px solid var(--border)' }}>
+            <label className="modal-label" htmlFor="core-id">
+              Install board platform
+            </label>
+            <div style={{ display: 'flex', gap: 5, marginTop: 5 }}>
+              <input
+                id="core-id"
+                className="text-input"
+                style={{ minWidth: 0, flex: 1 }}
+                value={coreId}
+                onChange={(event) => setCoreId(event.target.value)}
+                placeholder="arduino:avr"
+                disabled={isInstallingCore}
+              />
+              <button
+                className="btn btn-primary"
+                onClick={handleInstallCore}
+                disabled={isInstallingCore || !coreId.trim()}
+              >
+                {isInstallingCore ? 'Installing...' : 'Install'}
+              </button>
             </div>
-          ) : (
-            cores.map((c) => (
-              <div key={c.id} className="file-item" style={{ cursor: 'default' }}>
-                <div>
-                  <div style={{ color: '#e2e8f0', fontWeight: 500 }}>{c.name}</div>
-                  <div style={{ color: '#64748b', fontSize: 11 }}>{c.id}</div>
-                </div>
-                <span className="badge">{c.installed}</span>
+            {coreInstallError && (
+              <div role="alert" style={{ color: 'var(--error)', fontSize: 11, marginTop: 5 }}>
+                {coreInstallError}
               </div>
-            ))
-          )}
+            )}
+          </div>
+          <div className="sidebar-list" style={{ paddingTop: 8 }}>
+            {cores.length === 0 ? (
+              <div style={{ padding: 10, color: '#64748b', fontSize: 12 }}>
+                No installed board platforms yet.
+              </div>
+            ) : (
+              cores.map((c) => (
+                <div key={c.id} className="file-item" style={{ cursor: 'default' }}>
+                  <div>
+                    <div style={{ color: '#e2e8f0', fontWeight: 500 }}>{c.name}</div>
+                    <div style={{ color: '#64748b', fontSize: 11 }}>{c.id}</div>
+                  </div>
+                  <span className="badge">{c.installed}</span>
+                </div>
+              ))
+            )}
+          </div>
         </div>
       )}
 

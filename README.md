@@ -11,7 +11,8 @@ Download the latest x64 installer from [GitHub Releases](https://github.com/OneD
 
 The Windows builds are currently unsigned, so Windows may show a SmartScreen warning when launching them.
 
-AvrIDE requires [Arduino CLI](https://arduino.github.io/arduino-cli/latest/installation/) to compile or upload sketches. Install it separately and make sure it is available on `PATH`. Install a board core with Arduino CLI, for example `arduino-cli core install arduino:avr`.
+The Windows releases bundle Arduino CLI 1.6.1, which AvrIDE uses automatically. Board platform cores are separate downloads; install the core for your board in the **Cores** panel (for example, `arduino:avr`) before compiling.
+See [third-party notices](./THIRD_PARTY_NOTICES.md) for Arduino CLI licensing and source.
 
 ## Development
 

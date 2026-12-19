@@ -479,6 +479,28 @@ export const App: React.FC = () => {
           onNewFile={() => setModalMode('file')}
           onNewModule={() => setModalMode('module')}
           cores={cores}
+          onInstallCore={async (coreId) => {
+            setBottomTab('output');
+            setOutputLog(`> Installing board platform "${coreId}"...\n`);
+            try {
+              const result = await window.avride.installCore(coreId);
+              setOutputLog((prev) => prev + (result.stdout || '') + (result.stderr || ''));
+              if (!result.success) {
+                throw new Error(result.stderr.trim() || `Failed to install "${coreId}"`);
+              }
+              const [coreList, allBoards] = await Promise.all([
+                window.avride.listCores(),
+                window.avride.listAllBoards(),
+              ]);
+              setCores(coreList);
+              setBoards(allBoards);
+              setOutputLog((prev) => prev + `\n✓ Installed "${coreId}"\n`);
+            } catch (error) {
+              const message = getErrorMessage(error);
+              setOutputLog((prev) => prev + `\n✕ Failed to install "${coreId}": ${message}\n`);
+              throw new Error(message);
+            }
+          }}
           libraries={libraries}
           onInstallLibrary={async (name, version) => {
             setBottomTab('output');
