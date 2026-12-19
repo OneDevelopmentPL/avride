@@ -20,7 +20,7 @@ import type {
 } from './types/ide';
 
 const DEFAULT_EDITOR_SETTINGS: EditorSettings = {
-  liveErrorCheck: true,
+  liveErrorCheck: false,
   liveCheckDelayMs: 4000,
   compilerWarningsAll: true,
   smoothScrolling: true,
@@ -44,12 +44,12 @@ function loadJsonSetting<T>(key: string, fallback: T): T {
 function loadEditorSettings(): EditorSettings {
   const settings = loadJsonSetting('avride.editorSettings', DEFAULT_EDITOR_SETTINGS);
   try {
-    if (localStorage.getItem('avride.liveCheckDefaultOn.v2') === '1') return settings;
-    localStorage.setItem('avride.liveCheckDefaultOn.v2', '1');
+    if (localStorage.getItem('avride.liveCheckDefaultOff.v3') === '1') return settings;
+    localStorage.setItem('avride.liveCheckDefaultOff.v3', '1');
   } catch {
-    return { ...settings, liveErrorCheck: true };
+    return { ...settings, liveErrorCheck: false };
   }
-  return { ...settings, liveErrorCheck: true };
+  return { ...settings, liveErrorCheck: false };
 }
 
 function getErrorMessage(error: unknown): string {
