@@ -6,10 +6,12 @@ Lightweight Arduino IDE built with Electron, React, TypeScript, and Monaco.
 
 Download the latest x64 installer from [GitHub Releases](https://github.com/OneDevelopmentPL/avride/releases/latest):
 
-- `AvrIDE Setup 0.1.0.exe` — interactive installer; lets you choose the installation directory.
-- `AvrIDE 0.1.0.exe` — portable version; runs without installation.
+- `AvrIDE Setup` — interactive installer; lets you choose the installation directory.
+- `AvrIDE` — portable version; runs without installation.
 
 The Windows builds are currently unsigned, so Windows may show a SmartScreen warning when launching them.
+
+AvrIDE requires [Arduino CLI](https://arduino.github.io/arduino-cli/latest/installation/) to compile or upload sketches. Install it separately and make sure it is available on `PATH`. Install a board core with Arduino CLI, for example `arduino-cli core install arduino:avr`.
 
 ## Development
 

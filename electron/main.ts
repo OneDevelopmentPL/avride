@@ -26,13 +26,33 @@ import {
   saveProjectFqbn,
   scanProject,
 } from './projectManager';
+import { resolveExistingProjectFile, resolveNewProjectFile } from './projectAccess';
 import { SerialManager } from './serialManager';
 
 let mainWindow: BrowserWindow | null = null;
+let activeProjectRoot: string | null = null;
+let hasUnsavedChanges = false;
+let allowWindowClose = false;
+let closePromptOpen = false;
 const serialManager = new SerialManager(() => mainWindow);
+
+function activateProject(rootPath: string): void {
+  activeProjectRoot = fs.realpathSync(rootPath);
+}
+
+function requireActiveProject(rootPath?: string): string {
+  if (!activeProjectRoot) {
+    throw new Error('No active project');
+  }
+  if (rootPath && fs.realpathSync(rootPath) !== activeProjectRoot) {
+    throw new Error('Requested project is not the active project');
+  }
+  return activeProjectRoot;
+}
 
 function createWindow() {
   const isMac = process.platform === 'darwin';
+  allowWindowClose = false;
 
   mainWindow = new BrowserWindow({
     width: 1360,
@@ -60,10 +80,46 @@ function createWindow() {
     mainWindow.loadFile(path.join(__dirname, '../dist/index.html'));
   }
 
-  mainWindow.on('closed', () => {
+  const window = mainWindow;
+  window.on('close', (event) => {
+    if (allowWindowClose || !hasUnsavedChanges) return;
+
+    event.preventDefault();
+    if (closePromptOpen) return;
+    closePromptOpen = true;
+    void dialog
+      .showMessageBox(window, {
+        type: 'warning',
+        buttons: ['Cancel', 'Discard changes'],
+        defaultId: 0,
+        cancelId: 0,
+        message: 'There are unsaved changes.',
+        detail: 'Close AvrIDE and discard them?',
+      })
+      .then(({ response }) => {
+        if (response === 1 && !window.isDestroyed()) {
+          hasUnsavedChanges = false;
+          allowWindowClose = true;
+          window.close();
+        }
+      })
+      .catch((error: unknown) => {
+        console.error('Failed to show the unsaved-changes prompt:', error);
+      })
+      .finally(() => {
+        closePromptOpen = false;
+      });
+  });
+
+  window.on('closed', () => {
     mainWindow = null;
   });
 }
+
+ipcMain.on('window:unsavedChanges', (event, value: unknown) => {
+  if (event.sender !== mainWindow?.webContents) return;
+  hasUnsavedChanges = value === true;
+});
 
 app.whenReady().then(() => {
   createWindow();
@@ -112,7 +168,14 @@ ipcMain.handle(
     unsavedFiles: Array<{ relativePath: string; content: string }>,
     fqbn: string,
     warningsAll: boolean
-  ) => liveCheckProject(projectPath, projectName, unsavedFiles, fqbn, warningsAll)
+  ) =>
+    liveCheckProject(
+      requireActiveProject(projectPath),
+      projectName,
+      unsavedFiles,
+      fqbn,
+      warningsAll
+    )
 );
 
 ipcMain.handle('cli:ports', async () => {
@@ -147,7 +210,7 @@ ipcMain.handle('cli:ports', async () => {
 });
 
 ipcMain.handle('cli:compile', (_e, projectPath: string, fqbn: string, warningsAll: boolean) =>
-  compileProject(projectPath, fqbn, warningsAll, emitCliOutput)
+  compileProject(requireActiveProject(projectPath), fqbn, warningsAll, emitCliOutput)
 );
 
 ipcMain.handle('cli:upload', async (_e, projectPath: string, fqbn: string, port: string) => {
@@ -156,15 +219,19 @@ ipcMain.handle('cli:upload', async (_e, projectPath: string, fqbn: string, port:
   if (wasConnectedToTarget) {
     await serialManager.disconnect();
   }
-  return uploadProject(projectPath, fqbn, port, emitCliOutput);
+  return uploadProject(requireActiveProject(projectPath), fqbn, port, emitCliOutput);
 });
 
 ipcMain.handle('cli:preprocessedCpp', (_e, projectPath: string) =>
-  readPreprocessedCpp(projectPath)
+  readPreprocessedCpp(requireActiveProject(projectPath))
 );
 
 // --- Project IPC ---
-ipcMain.handle('project:initStarter', () => ensureStarterProject());
+ipcMain.handle('project:initStarter', () => {
+  const project = ensureStarterProject();
+  activateProject(project.rootPath);
+  return project;
+});
 
 ipcMain.handle('project:openDialog', async () => {
   if (!mainWindow) return null;
@@ -173,25 +240,34 @@ ipcMain.handle('project:openDialog', async () => {
     title: 'Open Arduino Sketch / Project Folder',
   });
   if (result.canceled || result.filePaths.length === 0) return null;
-  return scanProject(result.filePaths[0]);
+  const project = scanProject(result.filePaths[0]);
+  activateProject(project.rootPath);
+  return project;
 });
 
-ipcMain.handle('project:scan', (_e, rootPath: string) => scanProject(rootPath));
+ipcMain.handle('project:scan', (_e, rootPath: string) => {
+  requireActiveProject(rootPath);
+  return scanProject(rootPath);
+});
 
 ipcMain.handle(
   'project:create',
   (_e, name: string, template: 'clean-ino' | 'modular-cpp', fqbn?: string) => {
     const workspace = getDefaultWorkspaceDir();
     fs.mkdirSync(workspace, { recursive: true });
-    return createNewProject(workspace, name, template, fqbn);
+    const project = createNewProject(workspace, name, template, fqbn);
+    activateProject(project.rootPath);
+    return project;
   }
 );
 
 ipcMain.handle(
   'project:createFile',
   (_e, projectRoot: string, relativePath: string, content = '') => {
-    const targetPath = path.join(projectRoot, relativePath);
+    const activeRoot = requireActiveProject(projectRoot);
+    const targetPath = resolveNewProjectFile(activeRoot, relativePath);
     fs.mkdirSync(path.dirname(targetPath), { recursive: true });
+    resolveNewProjectFile(activeRoot, relativePath);
     if (!fs.existsSync(targetPath)) {
       fs.writeFileSync(targetPath, content, 'utf-8');
     }
@@ -199,28 +275,32 @@ ipcMain.handle(
   }
 );
 
-ipcMain.handle('project:createModule', (_e, projectRoot: string, moduleName: string) =>
-  createCppModule(projectRoot, moduleName)
-);
+ipcMain.handle('project:createModule', (_e, projectRoot: string, moduleName: string) => {
+  const activeRoot = requireActiveProject(projectRoot);
+  return createCppModule(activeRoot, moduleName);
+});
 
 ipcMain.handle('project:readFile', (_e, filePath: string) => {
-  return fs.readFileSync(filePath, 'utf-8');
+  const safePath = resolveExistingProjectFile(requireActiveProject(), filePath);
+  return fs.readFileSync(safePath, 'utf-8');
 });
 
 ipcMain.handle('project:writeFile', (_e, filePath: string, content: string) => {
-  fs.writeFileSync(filePath, content, 'utf-8');
+  const safePath = resolveExistingProjectFile(requireActiveProject(), filePath);
+  fs.writeFileSync(safePath, content, 'utf-8');
   return true;
 });
 
 ipcMain.handle('project:deleteFile', (_e, filePath: string) => {
-  if (fs.existsSync(filePath)) {
-    fs.unlinkSync(filePath);
+  const safePath = resolveExistingProjectFile(requireActiveProject(), filePath);
+  if (fs.existsSync(safePath)) {
+    fs.unlinkSync(safePath);
   }
   return true;
 });
 
 ipcMain.handle('project:saveFqbn', (_e, projectRoot: string, fqbn: string) => {
-  saveProjectFqbn(projectRoot, fqbn);
+  saveProjectFqbn(requireActiveProject(projectRoot), fqbn);
   return true;
 });
 

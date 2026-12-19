@@ -15,6 +15,7 @@ import type {
 
 export interface AvrideApi {
   platform: NodeJS.Platform;
+  setUnsavedChanges: (hasUnsavedChanges: boolean) => void;
   getCliStatus: () => Promise<CliStatus>;
   listAllBoards: () => Promise<BoardInfo[]>;
   listPorts: () => Promise<SerialPortInfo[]>;

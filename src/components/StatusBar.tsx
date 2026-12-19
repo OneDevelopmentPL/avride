@@ -27,7 +27,14 @@ export const StatusBar: React.FC<StatusBarProps> = ({
   return (
     <footer className="statusbar">
       <div className="statusbar-group">
-        <span style={{ color: cliStatus.available ? '#22c55e' : '#ef4444' }}>
+        <span
+          title={
+            cliStatus.available
+              ? cliStatus.path
+              : cliStatus.error || 'Install Arduino CLI to compile and upload sketches.'
+          }
+          style={{ color: cliStatus.available ? '#22c55e' : '#ef4444' }}
+        >
           ● {cliStatus.available ? `arduino-cli ${cliStatus.version}` : 'arduino-cli missing'}
         </span>
         <span>{selectedFqbn}</span>

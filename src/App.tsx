@@ -41,6 +41,10 @@ function loadJsonSetting<T>(key: string, fallback: T): T {
   }
 }
 
+function getErrorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
 export const App: React.FC = () => {
   const isMac = window.avride.platform === 'darwin';
 
@@ -102,6 +106,11 @@ export const App: React.FC = () => {
     },
     [tabs]
   );
+
+  const confirmDiscardUnsavedChanges = useCallback(() => {
+    if (!tabs.some((tab) => tab.dirty && !tab.readOnly)) return true;
+    return window.confirm('You have unsaved changes. Discard them and continue?');
+  }, [tabs]);
 
   const loadProject = useCallback(async (proj: ProjectInfo) => {
     setProject(proj);
@@ -183,33 +192,49 @@ export const App: React.FC = () => {
     };
   }, []);
 
+  useEffect(() => {
+    window.avride.setUnsavedChanges(tabs.some((tab) => tab.dirty && !tab.readOnly));
+  }, [tabs]);
+
   const saveFile = useCallback(async (filePath: string) => {
-    setTabs((prev) => {
-      const target = prev.find((t) => t.path === filePath);
-      if (target && !target.readOnly) {
-        window.avride.writeFile(filePath, target.content);
-      }
-      return prev.map((t) => (t.path === filePath ? { ...t, dirty: false } : t));
-    });
-  }, []);
+    const target = tabs.find((tab) => tab.path === filePath);
+    if (!target || target.readOnly) return;
+    try {
+      await window.avride.writeFile(filePath, target.content);
+      setTabs((prev) =>
+        prev.map((tab) =>
+          tab.path === filePath && tab.content === target.content ? { ...tab, dirty: false } : tab
+        )
+      );
+    } catch (error) {
+      setBottomTab('output');
+      setOutputLog(`✕ Failed to save ${target.name}: ${getErrorMessage(error)}\n`);
+    }
+  }, [tabs]);
 
   const saveAllDirty = useCallback(async () => {
     for (const tab of tabs) {
       if (tab.dirty && !tab.readOnly) {
         await window.avride.writeFile(tab.path, tab.content);
+        setTabs((prev) =>
+          prev.map((current) =>
+            current.path === tab.path && current.content === tab.content
+              ? { ...current, dirty: false }
+              : current
+          )
+        );
       }
     }
-    setTabs((prev) => prev.map((t) => ({ ...t, dirty: false })));
   }, [tabs]);
 
   const handleVerify = useCallback(async () => {
     if (!project || isCompiling || isUploading) return;
-    await saveAllDirty();
     setIsCompiling(true);
     setBottomTab('output');
     setOutputLog(`> Compiling ${project.name} for ${selectedFqbn}...\n`);
 
     try {
+      await saveAllDirty();
       const res = await window.avride.compile(
         project.rootPath,
         selectedFqbn,
@@ -227,6 +252,8 @@ export const App: React.FC = () => {
       if (!res.success || res.diagnostics.length > 0) {
         setBottomTab('problems');
       }
+    } catch (error) {
+      setOutputLog((prev) => prev + `\n✕ Compile aborted: ${getErrorMessage(error)}\n`);
     } finally {
       setIsCompiling(false);
     }
@@ -234,12 +261,12 @@ export const App: React.FC = () => {
 
   const handleUpload = useCallback(async () => {
     if (!project || !selectedPort || isCompiling || isUploading) return;
-    await saveAllDirty();
     setIsUploading(true);
     setBottomTab('output');
     setOutputLog(`> Compiling & Uploading ${project.name} to ${selectedPort} (${selectedFqbn})...\n`);
 
     try {
+      await saveAllDirty();
       const compileRes = await window.avride.compile(
         project.rootPath,
         selectedFqbn,
@@ -261,7 +288,9 @@ export const App: React.FC = () => {
       const summary = upRes.success
         ? `\n✓ Upload complete in ${(upRes.durationMs / 1000).toFixed(2)}s\n`
         : `\n✕ Upload failed in ${(upRes.durationMs / 1000).toFixed(2)}s\n`;
-      setOutputLog((prev) => prev + (upRes.stdout || '') + summary);
+      setOutputLog((prev) => prev + (upRes.stdout || '') + (upRes.stderr || '') + summary);
+    } catch (error) {
+      setOutputLog((prev) => prev + `\n✕ Upload aborted: ${getErrorMessage(error)}\n`);
     } finally {
       setIsUploading(false);
     }
@@ -390,7 +419,13 @@ export const App: React.FC = () => {
 
   const handleJumpToProblem = async (diag: CompilerDiagnostic) => {
     if (!diag.file) return;
-    await openFile(diag.file);
+    try {
+      await openFile(diag.file);
+    } catch (error) {
+      setBottomTab('output');
+      setOutputLog(`✕ Cannot open ${diag.file}: ${getErrorMessage(error)}\n`);
+      return;
+    }
     setJumpRequest({
       path: diag.file,
       line: diag.line,
@@ -416,6 +451,7 @@ export const App: React.FC = () => {
         onUpload={handleUpload}
         onNewProject={() => setModalMode('project')}
         onOpenFolder={async () => {
+          if (!confirmDiscardUnsavedChanges()) return;
           const opened = await window.avride.openProjectDialog();
           if (opened) await loadProject(opened);
         }}
@@ -507,6 +543,14 @@ export const App: React.FC = () => {
             activePath={activePath}
             onSelectTab={setActivePath}
             onCloseTab={(pathToClose) => {
+              const target = tabs.find((tab) => tab.path === pathToClose);
+              if (
+                target?.dirty &&
+                !target.readOnly &&
+                !window.confirm(`Discard unsaved changes in "${target.name}"?`)
+              ) {
+                return;
+              }
               setTabs((prev) => {
                 const next = prev.filter((t) => t.path !== pathToClose);
                 if (activePath === pathToClose) {
@@ -603,8 +647,10 @@ export const App: React.FC = () => {
           mode={modalMode}
           onClose={() => setModalMode(null)}
           onCreateProject={async (name, template) => {
+            if (!confirmDiscardUnsavedChanges()) return false;
             const proj = await window.avride.createProject(name, template, selectedFqbn);
             await loadProject(proj);
+            return true;
           }}
           onCreateFile={async (fileName) => {
             if (!project) return;

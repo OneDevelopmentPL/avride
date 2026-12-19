@@ -2,6 +2,8 @@ import { contextBridge, ipcRenderer } from 'electron';
 
 const avrideApi = {
   platform: process.platform,
+  setUnsavedChanges: (hasUnsavedChanges: boolean) =>
+    ipcRenderer.send('window:unsavedChanges', hasUnsavedChanges),
 
   // CLI & Boards
   getCliStatus: () => ipcRenderer.invoke('cli:status'),

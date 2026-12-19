@@ -119,7 +119,10 @@ export function createNewProject(
   if (!safeName) throw new Error('Invalid project name');
 
   const projectDir = path.join(parentDir, safeName);
-  fs.mkdirSync(projectDir, { recursive: true });
+  if (fs.existsSync(projectDir)) {
+    throw new Error(`Project "${safeName}" already exists`);
+  }
+  fs.mkdirSync(projectDir);
 
   if (template === 'clean-ino') {
     const content = `void setup() {

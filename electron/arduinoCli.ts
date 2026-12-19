@@ -437,6 +437,14 @@ export async function liveCheckProject(
   for (const uf of unsavedFiles) {
     if (!uf.relativePath) continue;
     const target = path.join(liveSketchDir, uf.relativePath);
+    const relativeTarget = path.relative(liveSketchDir, path.resolve(target));
+    if (
+      relativeTarget === '..' ||
+      relativeTarget.startsWith(`..${path.sep}`) ||
+      path.isAbsolute(relativeTarget)
+    ) {
+      throw new Error('Unsaved file path is outside the project');
+    }
     fs.mkdirSync(path.dirname(target), { recursive: true });
     fs.writeFileSync(target, uf.content, 'utf-8');
   }

@@ -3,9 +3,9 @@ import React, { useState } from 'react';
 interface NewProjectModalProps {
   mode: 'project' | 'file' | 'module';
   onClose: () => void;
-  onCreateProject: (name: string, template: 'clean-ino' | 'modular-cpp') => void;
-  onCreateFile: (fileName: string) => void;
-  onCreateModule: (moduleName: string) => void;
+  onCreateProject: (name: string, template: 'clean-ino' | 'modular-cpp') => Promise<boolean>;
+  onCreateFile: (fileName: string) => Promise<void>;
+  onCreateModule: (moduleName: string) => Promise<void>;
 }
 
 export const NewProjectModal: React.FC<NewProjectModalProps> = ({
@@ -19,19 +19,34 @@ export const NewProjectModal: React.FC<NewProjectModalProps> = ({
     mode === 'project' ? 'MyCleanSketch' : mode === 'module' ? 'SensorDriver' : 'helpers.hpp'
   );
   const [template, setTemplate] = useState<'clean-ino' | 'modular-cpp'>('modular-cpp');
+  const [error, setError] = useState('');
+  const [isCreating, setIsCreating] = useState(false);
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     const trimmed = name.trim();
     if (!trimmed) return;
-    if (mode === 'project') onCreateProject(trimmed, template);
-    else if (mode === 'file') onCreateFile(trimmed);
-    else onCreateModule(trimmed);
-    onClose();
+    setError('');
+    setIsCreating(true);
+    try {
+      if (mode === 'project') {
+        const created = await onCreateProject(trimmed, template);
+        if (!created) return;
+      } else if (mode === 'file') {
+        await onCreateFile(trimmed);
+      } else {
+        await onCreateModule(trimmed);
+      }
+      onClose();
+    } catch (createError) {
+      setError(createError instanceof Error ? createError.message : String(createError));
+    } finally {
+      setIsCreating(false);
+    }
   };
 
   return (
-    <div className="modal-backdrop" onClick={onClose}>
+    <div className="modal-backdrop" onClick={() => !isCreating && onClose()}>
       <form className="modal" onClick={(e) => e.stopPropagation()} onSubmit={handleSubmit}>
         <div className="modal-title">
           {mode === 'project'
@@ -55,6 +70,7 @@ export const NewProjectModal: React.FC<NewProjectModalProps> = ({
             autoFocus
             value={name}
             onChange={(e) => setName(e.target.value)}
+            disabled={isCreating}
           />
         </div>
 
@@ -66,6 +82,7 @@ export const NewProjectModal: React.FC<NewProjectModalProps> = ({
               style={{ width: '100%', maxWidth: '100%' }}
               value={template}
               onChange={(e) => setTemplate(e.target.value as 'clean-ino' | 'modular-cpp')}
+              disabled={isCreating}
             >
               <option value="modular-cpp">
                 Modular .ino + C++ (.hpp / .cpp) — Recommended
@@ -75,12 +92,18 @@ export const NewProjectModal: React.FC<NewProjectModalProps> = ({
           </div>
         )}
 
+        {error && (
+          <div role="alert" style={{ color: 'var(--error)', fontSize: 12, marginTop: 10 }}>
+            {error}
+          </div>
+        )}
+
         <div className="modal-actions">
-          <button type="button" className="btn" onClick={onClose}>
+          <button type="button" className="btn" onClick={onClose} disabled={isCreating}>
             Cancel
           </button>
-          <button type="submit" className="btn btn-primary">
-            Create
+          <button type="submit" className="btn btn-primary" disabled={isCreating}>
+            {isCreating ? 'Creating...' : 'Create'}
           </button>
         </div>
       </form>
